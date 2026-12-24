@@ -8,7 +8,7 @@ from pydantic import ValidationError
 from contract import ContainmentDecision, EnforceResponse, TelemetryBundle
 
 
-FIXTURE_DIR = Path("../tests/fixtures/control_plane")
+FIXTURE_DIR = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "control_plane"
 PROTECTED_IPS = {"192.168.1.100"}
 
 

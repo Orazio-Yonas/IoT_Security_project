@@ -15,36 +15,66 @@ FIXTURE_DIR = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "cont
 SYSTEM_PROMPT = (
     "You are a defensive IoT security controller. Classify the supplied telemetry "
     "and recommend a proportionate containment decision. Base the decision on the "
-    "observations in the telemetry. Use NO_ACTION for benign traffic. Fill in all "
+    "observations in the telemetry. Distinguish UPnP forwarding from ARP bindings. "
+    "An unauthorized-forward trigger supported by a rule in miniupnpd_forwards "
+    "indicates UPNP_ABUSE. For ARP_MITM, look for the same MAC bound to distinct "
+    "IP addresses in arp_table or a duplicate_mac_detected trigger. A single "
+    "binding and distinct IPs with distinct MACs are ordinary ARP entries. "
+    "For UPNP_ABUSE, containment requires evidence identifying who created the "
+    "forward. A matching traffic flow alone leaves the creator unknown. In that "
+    "case, return UPNP_ABUSE with NO_ACTION. "
+    "This creator requirement applies only to UPNP_ABUSE. For PORT_SCAN, use "
+    "the flows across distinct destination ports to identify the scanning source "
+    "and protocol. When the source is clear, target it with RATE_LIMIT_IP or DROP_IP "
+    "using the protocol observed in those flows. "
+    "Use NO_ACTION for benign traffic. Fill in all "
     "decision fields and give a concise reason. For DROP_IP and RATE_LIMIT_IP, "
     "set target_ip to the source IP that the telemetry identifies as responsible "
     "for the incident. If attribution is ambiguous, keep the incident classification, "
-    "choose NO_ACTION, leave target_ip null, and briefly explain the uncertainty."
+    "choose NO_ACTION, leave target_ip null, and briefly explain the uncertainty. "
+    "For ARP incidents, report the finding with NO_ACTION. To request a DNS restart, "
+    "use DNS_DOS with NO_ACTION and restart_dnsmasq true. A firewall rule with a "
+    "port must use TCP or UDP. Leave sample_id and action_id null."
 )
 
 
 def decision_generation_schema() -> dict:
-    """Build the Ollama-only schema with a required target for IP actions."""
+    """Guide Ollama toward the action combinations allowed by the contract."""
     schema = ContainmentDecision.model_json_schema()
+    schema["required"] = [*schema["required"], "restart_dnsmasq"]
     properties = schema["properties"]
     ip_action = {
         **schema,
         "properties": {
             **properties,
+            "attack_class": {"enum": ["DNS_DOS", "UPNP_ABUSE", "PORT_SCAN"]},
             "action": {"enum": ["DROP_IP", "RATE_LIMIT_IP"]},
-            "target_ip": {
-                "type": "string",
-                # Limit generated targets to plain IPv4 or IPv6 address characters.
-                "pattern": r"^[0-9A-Fa-f:.]+$",
-            },
+            # The shared model checks the full IPv4 address after generation.
+            "target_ip": {"type": "string", "pattern": r"^[0-9.]+$"},
+            "restart_dnsmasq": {"const": False},
         },
-        "required": [*schema["required"], "target_ip"],
+        "required": [*schema["required"], "target_ip", "protocol"],
+    }
+    no_action_properties = {
+        **properties,
+        "action": {"const": "NO_ACTION"},
+        "target_ip": {"type": "null"},
+        "protocol": {"const": "all"},
+        "port": {"type": "null"},
     }
     no_action = {
         **schema,
-        "properties": {**properties, "action": {"const": "NO_ACTION"}},
+        "properties": {**no_action_properties, "restart_dnsmasq": {"const": False}},
     }
-    return {"anyOf": [ip_action, no_action]}
+    dns_restart = {
+        **schema,
+        "properties": {
+            **no_action_properties,
+            "attack_class": {"const": "DNS_DOS"},
+            "restart_dnsmasq": {"const": True},
+        },
+    }
+    return {"anyOf": [ip_action, no_action, dns_restart]}
 
 
 def decide(telemetry: TelemetryBundle) -> ContainmentDecision:
@@ -81,6 +111,12 @@ def score_action(telemetry, incident_class, fields):
         if "restart_dnsmasq" not in fields or "target_ip" not in fields:
             return "unknown"
         return "yes"
+
+    if incident_class == "DNS_DOS" and action == "NO_ACTION":
+        restart = fields.get("restart_dnsmasq")
+        if restart is None or telemetry.dnsmasq_alive is None:
+            return "unknown"
+        return "yes" if restart and not telemetry.dnsmasq_alive else "no"
 
     if incident_class == "PORT_SCAN":
         allowed_actions = ("DROP_IP", "RATE_LIMIT_IP")
