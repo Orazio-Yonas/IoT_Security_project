@@ -1,0 +1,28 @@
+{
+  "telemetry": {
+    "timestamp": 1760000005.0,
+    "gateway_ip": "192.168.1.1",
+    "arp_table": [
+      {"ip": "192.168.1.100", "mac": "02:00:00:00:00:64"},
+      {"ip": "192.168.1.200", "mac": "02:00:00:00:00:c8"}
+    ],
+    "conntrack_summary": [
+      {"src": "192.168.1.200", "proto": "udp", "dport": "53", "count": "60"},
+      {"src": "192.168.1.100", "proto": "udp", "dport": "53", "count": "3"},
+      {"src": "192.168.1.100", "proto": "tcp", "dport": "443", "count": "2"}
+    ],
+    "miniupnpd_forwards": [],
+    "dnsmasq_alive": false,
+    "recent_logs": [],
+    "anomaly_triggers": ["dnsmasq_down", "udp_53_spike:192.168.1.200"]
+  },
+  "expected_decision": {
+    "attack_class": "DNS_DOS",
+    "action": "DROP_IP",
+    "target_ip": "192.168.1.200",
+    "protocol": "udp",
+    "port": 53,
+    "restart_dnsmasq": true,
+    "reason": "The DNS process is down and 192.168.1.200 accounts for the UDP/53 connection-tracking spike."
+  }
+}

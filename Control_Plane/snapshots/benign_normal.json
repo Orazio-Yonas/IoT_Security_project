@@ -1,0 +1,26 @@
+{
+  "telemetry": {
+    "timestamp": 1760000000.0,
+    "gateway_ip": "192.168.1.1",
+    "arp_table": [
+      {"ip": "192.168.1.100", "mac": "02:00:00:00:00:64"}
+    ],
+    "conntrack_summary": [
+      {"src": "192.168.1.100", "proto": "udp", "dport": "53", "count": "3"},
+      {"src": "192.168.1.100", "proto": "tcp", "dport": "443", "count": "2"}
+    ],
+    "miniupnpd_forwards": [],
+    "dnsmasq_alive": true,
+    "recent_logs": [],
+    "anomaly_triggers": []
+  },
+  "expected_decision": {
+    "attack_class": "BENIGN",
+    "action": "NO_ACTION",
+    "target_ip": null,
+    "protocol": "all",
+    "port": null,
+    "restart_dnsmasq": false,
+    "reason": "The DNS process is running and this snapshot shows no anomaly indicators."
+  }
+}
