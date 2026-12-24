@@ -1,0 +1,10 @@
+{
+  "gateway_ip": "192.168.1.1",
+  "client_ip": "192.168.1.100",
+  "lan": "192.168.1.0/24",
+  "client_mac": null,
+  "dns_rules": [],
+  "approved_rows": null,
+  "min_queries": 4,
+  "reply_floor": 0.75
+}

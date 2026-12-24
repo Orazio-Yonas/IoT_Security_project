@@ -1,1 +1,42 @@
-.venv
+# Local credentials and machine-specific settings
+.env
+.env.*
+!.env.example
+*.pem
+*.priv
+*.der
+*.key
+*.p12
+*.pfx
+id_rsa
+id_ed25519
+.aws/
+config/local*.json
+
+# Python environments and generated files
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Lab output, packet captures and virtual machines
+runs/
+reports/
+*.pcap*
+*.log
+*.vmx
+*.vmdk
+*.vmsn
+*.vmem
+*.vmss
+
+# Local editor and OS files
+.vscode/
+.idea/
+.DS_Store
+*~
