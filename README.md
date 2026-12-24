@@ -2,8 +2,6 @@
 
 Laptop A collects telemetry from an IoTGoat gateway and checks it against a lab policy. Laptop B runs the controller and uses the API to read telemetry and request containment. Both hosts use the models in [shared/contract.py](shared/contract.py).
 
-![Two-host architecture showing the isolated lab, collector and control plane](docs/architecture.png)
-
 ## Architecture Overview
 
 Laptop A uses two VMware host-only networks to separate lab traffic from gateway management.
@@ -18,7 +16,7 @@ Laptop A uses two VMware host-only networks to separate lab traffic from gateway
 | **Benign Client VM (Ubuntu/Alpine)** | `192.168.1.100` | — | Generates normal HTTP/DNS traffic and benign DNS bursts |
 | **Attacker VM (Kali/Ubuntu)** | `192.168.1.200` | — | Runs ARP MitM, DNS DoS, MiniUPnP abuse, and port scan scripts |
 
-## Setup and offline tests
+## Setup
 
 Run these commands from the repository root with Python 3.10 or later.
 
@@ -26,16 +24,15 @@ Run these commands from the repository root with Python 3.10 or later.
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
-python -m unittest discover -s tests
 ```
 
-The tests use synthetic data in `tests/fixtures/` and run without a gateway or credentials.
+The lab policy and credentials are local to each installation. On a fresh clone, add `.env`, `.env.*`, `.venv/`, `config/` and `runs/` to `.git/info/exclude` before creating those files or directories.
 
 ## Running the gateway API
 
-1. Copy `.env.example` to `.env` if you do not already have one. Set a unique `API_TOKEN` of at least 32 characters. Leave `ALLOW_LIVE_CHANGES=0` for dry runs.
+1. Create a local `.env` with a unique `API_TOKEN` of at least 32 characters. Leave `ALLOW_LIVE_CHANGES=0` for dry runs.
 2. Verify the gateway SSH host key and add it to your known hosts file. Configure an SSH key in `.env` or use your SSH agent.
-3. Check the addresses in [config/lab.json](config/lab.json). For a machine-specific policy, copy it to `config/local.json` and set `IOTGOAT_POLICY=config/local.json`.
+3. Supply your lab policy at `config/lab.json` or set `IOTGOAT_POLICY` to its path. The required JSON fields are validated by [policy_file](data_plane/review.py). Match `gateway_ip` and `client_ip` to `IOTGOAT_LAN_IP` and `BENIGN_CLIENT_IP`.
 4. Start one worker on the local host.
 
 ```bash
