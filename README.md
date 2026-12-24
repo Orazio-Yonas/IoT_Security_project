@@ -32,8 +32,7 @@ The lab policy and credentials are local to each installation. On a fresh clone,
 
 1. Create a local `.env` with a unique `API_TOKEN` of at least 32 characters. Leave `ALLOW_LIVE_CHANGES=0` for dry runs.
 2. Verify the gateway SSH host key and add it to your known hosts file. Configure an SSH key in `.env` or use your SSH agent.
-3. Supply your lab policy at `config/lab.json` or set `IOTGOAT_POLICY` to its path. The required JSON fields are validated by [policy_file](data_plane/review.py). Match `gateway_ip` and `client_ip` to `IOTGOAT_LAN_IP` and `BENIGN_CLIENT_IP`.
-4. Start one worker on the local host.
+3. Start one worker on the local host.
 
 ```bash
 python -m uvicorn data_plane.live_gateway_api:app --env-file .env --host 127.0.0.1 --port 8000
@@ -49,5 +48,3 @@ For access from Laptop B, bind to Laptop A's Tailscale address instead of loopba
 | `POST /enforce` | Submit a containment decision. Live changes require local approval. |
 
 Optional DNS monitoring uses Scapy and `dumpcap` with capture permissions on the interface named by `IOTGOAT_DNS_IFACE`. Leave it blank to disable capture. The benign VM can run `data_plane/client_probe.py` to publish client health checks.
-
-Keep credentials, local policy overrides, approvals and telemetry archives out of Git. The local maintenance script `reset_lab.sh` clears the lab guard rules and restarts DNS when explicitly confirmed.
