@@ -1,3 +1,11 @@
-tests/
+/tests/*
+!/tests/test_data_plane_telemetry.py
+!/tests/test_controller_cli.py
+!/tests/fixtures/
+/tests/fixtures/*
+!/tests/fixtures/held_out/
+/tests/fixtures/held_out/*
+!/tests/fixtures/held_out/dns_dos.json
+!/tests/fixtures/held_out/benign_dns_burst.json
 IoT_Security_project_proposal.pdf
 

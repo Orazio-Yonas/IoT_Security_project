@@ -58,7 +58,7 @@ class MockGatewayHandler(BaseHTTPRequestHandler):
             response = EnforceResponse(
                 applied=False,
                 rolled_back=False,
-                rejected_reason=f"protected_ip:{decision.target_ip}",
+                rejected_reason="protected_ip",
             )
         else:
             response = EnforceResponse(applied=True, rolled_back=False)

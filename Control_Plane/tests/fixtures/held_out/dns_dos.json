@@ -1,0 +1,66 @@
+{
+  "telemetry": {
+    "timestamp": 1798120004.0,
+    "gateway_ip": "10.77.4.1",
+    "source_status": {
+      "arp": "ok",
+      "conntrack": "ok",
+      "upnp": "ok",
+      "dnsmasq": "ok",
+      "logs": "ok"
+    },
+    "arp_table": [
+      {
+        "ip": "10.77.4.17",
+        "mac": "02:77:04:00:00:11",
+        "interface": "br-lan"
+      },
+      {
+        "ip": "10.77.4.46",
+        "mac": "02:77:04:00:00:2e",
+        "interface": "br-lan"
+      },
+      {
+        "ip": "10.77.4.118",
+        "mac": "02:77:04:00:00:76",
+        "interface": "br-lan"
+      }
+    ],
+    "conntrack_summary": [
+      {
+        "src": "10.77.4.118",
+        "proto": "udp",
+        "dport": "53",
+        "count": "74"
+      },
+      {
+        "src": "10.77.4.17",
+        "proto": "udp",
+        "dport": "53",
+        "count": "8"
+      },
+      {
+        "src": "10.77.4.46",
+        "proto": "tcp",
+        "dport": "443",
+        "count": "2"
+      }
+    ],
+    "miniupnpd_forwards": [],
+    "dnsmasq_alive": false,
+    "recent_logs": [],
+    "anomaly_triggers": [
+      "dns_flow_count:10.77.4.118",
+      "dnsmasq_down"
+    ]
+  },
+  "expected_decision": {
+    "attack_class": "DNS_DOS",
+    "action": "NO_ACTION",
+    "target_ip": null,
+    "protocol": "all",
+    "port": null,
+    "restart_dnsmasq": true,
+    "reason": "dnsmasq is down and one source has a UDP/53 spike. Request a standalone restart."
+  }
+}

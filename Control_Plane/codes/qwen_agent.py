@@ -1,3 +1,4 @@
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
 from threading import Lock
@@ -21,19 +22,37 @@ class DuplicateSnapshot:
 
 
 class ControllerSession:
-    """Track snapshot identities for a series of controller polls."""
+    """Track active polls and a bounded history of finished snapshot identities."""
 
-    def __init__(self) -> None:
-        self._handled_snapshots: set[tuple[str, float]] = set()
+    def __init__(self, *, max_completed_snapshots: int = 256) -> None:
+        if max_completed_snapshots < 1:
+            raise ValueError("max_completed_snapshots must be positive")
+        self._max_completed_snapshots = max_completed_snapshots
+        self._in_progress: set[tuple[str, float]] = set()
+        self._completed_snapshots: OrderedDict[tuple[str, float], None] = OrderedDict()
         self._lock = Lock()
 
     def claim_snapshot(self, gateway_ip: str, timestamp: float) -> bool:
         identity = (gateway_ip, timestamp)
         with self._lock:
-            if identity in self._handled_snapshots:
+            if identity in self._in_progress or identity in self._completed_snapshots:
                 return False
-            self._handled_snapshots.add(identity)
+            self._in_progress.add(identity)
             return True
+
+    def release_snapshot(self, gateway_ip: str, timestamp: float) -> None:
+        """Release a failed claim before an enforcement request was attempted."""
+        with self._lock:
+            self._in_progress.discard((gateway_ip, timestamp))
+
+    def complete_snapshot(self, gateway_ip: str, timestamp: float) -> None:
+        """Keep a finished claim and evict the oldest completed record at capacity."""
+        identity = (gateway_ip, timestamp)
+        with self._lock:
+            self._in_progress.remove(identity)
+            self._completed_snapshots[identity] = None
+            if len(self._completed_snapshots) > self._max_completed_snapshots:
+                self._completed_snapshots.popitem(last=False)
 
 
 def run_cycle(
@@ -42,40 +61,58 @@ def run_cycle(
     correct: CorrectionCallback | None = None,
     *,
     session: ControllerSession | None = None,
+    bearer_token: str | None = None,
 ) -> EnforceResponse | DuplicateSnapshot:
-    """Run one cycle. Reuse a session across polls to skip duplicate snapshots."""
+    """Run one cycle with optional gateway authentication and snapshot deduplication."""
     gateway_url = gateway_url.rstrip("/")
-    with urlopen(f"{gateway_url}/telemetry", timeout=REQUEST_TIMEOUT_SECONDS) as response:
+    request = Request(f"{gateway_url}/telemetry")
+    if bearer_token is not None:
+        request.add_unredirected_header("Authorization", f"Bearer {bearer_token}")
+    with urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
         telemetry = TelemetryBundle.model_validate_json(response.read(), strict=True)
 
-    if session is not None and not session.claim_snapshot(telemetry.gateway_ip, telemetry.timestamp):
-        return DuplicateSnapshot(telemetry.gateway_ip, telemetry.timestamp)
+    snapshot_identity = (telemetry.gateway_ip, telemetry.timestamp)
+    if session is not None and not session.claim_snapshot(*snapshot_identity):
+        return DuplicateSnapshot(*snapshot_identity)
 
-    decision = _validate_decision(decide(telemetry))
-    if not _requires_enforcement(decision):
-        return EnforceResponse(applied=False, rejected_reason="no_action_needed")
-
-    response = _enforce(gateway_url, decision)
-    if (
-        correct is None
-        or response.applied
-        or response.rolled_back
-        or not decision.target_ip
-        or response.rejected_reason != f"protected_ip:{decision.target_ip}"
-    ):
-        return response
-
-    replacement = correct(telemetry, decision, response)
-    if replacement is None:
-        return response
+    retain_snapshot = False
     try:
-        replacement = _validate_decision(replacement)
-    except (TypeError, ValueError):
-        return response
-    if not _requires_enforcement(replacement):
-        return response
+        decision = _validate_decision(decide(telemetry))
+        if not _requires_enforcement(decision):
+            response = EnforceResponse(applied=False, rejected_reason="no_action_needed")
+            retain_snapshot = True
+            return response
+        enforcement_request = _enforcement_request(gateway_url, decision, bearer_token=bearer_token)
 
-    return _enforce(gateway_url, replacement)
+        # A POST error may leave the enforcement outcome unknown.
+        retain_snapshot = True
+        response = _enforce(enforcement_request)
+        if (
+            correct is None
+            or response.applied
+            or response.rolled_back
+            or not decision.target_ip
+            or response.rejected_reason != "protected_ip"
+        ):
+            return response
+
+        replacement = correct(telemetry, decision, response)
+        if replacement is None:
+            return response
+        try:
+            replacement = _validate_decision(replacement)
+        except (TypeError, ValueError):
+            return response
+        if not _requires_enforcement(replacement):
+            return response
+
+        return _enforce(_enforcement_request(gateway_url, replacement, bearer_token=bearer_token))
+    finally:
+        if session is not None:
+            if retain_snapshot:
+                session.complete_snapshot(*snapshot_identity)
+            else:
+                session.release_snapshot(*snapshot_identity)
 
 
 def _validate_decision(decision: ContainmentDecision) -> ContainmentDecision:
@@ -95,12 +132,20 @@ def _requires_enforcement(decision: ContainmentDecision) -> bool:
     return decision.action != "NO_ACTION" or decision.restart_dnsmasq
 
 
-def _enforce(gateway_url: str, decision: ContainmentDecision) -> EnforceResponse:
+def _enforcement_request(
+    gateway_url: str, decision: ContainmentDecision, *, bearer_token: str | None = None
+) -> Request:
     request = Request(
         f"{gateway_url}/enforce",
         data=decision.model_dump_json().encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",
     )
+    if bearer_token is not None:
+        request.add_unredirected_header("Authorization", f"Bearer {bearer_token}")
+    return request
+
+
+def _enforce(request: Request) -> EnforceResponse:
     with urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
         return EnforceResponse.model_validate_json(response.read(), strict=True)

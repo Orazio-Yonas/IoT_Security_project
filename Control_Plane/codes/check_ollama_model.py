@@ -97,7 +97,41 @@ def decide(telemetry: TelemetryBundle) -> ContainmentDecision:
     )
     with urlopen(request, timeout=300) as response:
         message = json.load(response)["message"]
-    return ContainmentDecision.model_validate_json(message["content"], strict=True)
+    decision = ContainmentDecision.model_validate_json(message["content"], strict=True)
+    if decision.restart_dnsmasq:
+        # Contract validation permits this flag only for a standalone DNS restart.
+        return decision.model_copy(update={"reason": dns_restart_reason(telemetry)})
+    return decision
+
+
+def dns_restart_reason(telemetry: TelemetryBundle) -> str:
+    """Explain a restart using only observations from the decision snapshot."""
+    reason = "Request a standalone dnsmasq restart."
+    if telemetry.dnsmasq_alive is False:
+        reason += " Telemetry reports dnsmasq is down."
+    if telemetry.source_status.get("conntrack") in ("truncated", "error"):
+        return reason
+
+    # Saved snapshots can use the older UDP/53 trigger name.
+    sources = {
+        trigger.partition(":")[2]
+        for trigger in telemetry.anomaly_triggers
+        if trigger.startswith(("dns_flow_count:", "udp_53_spike:"))
+    }
+    if len(sources) != 1 or "" in sources:
+        return reason
+
+    counts = [
+        flow.get("count", "")
+        for flow in telemetry.conntrack_summary
+        if flow.get("src") in sources and flow.get("proto") == "udp" and flow.get("dport") == "53"
+    ]
+    if len(counts) != 1 or not (counts[0].isascii() and counts[0].isdecimal()):
+        return reason
+
+    with_count = f"{reason} The flagged source has {counts[0]} tracked UDP/53 entries in the snapshot."
+    # The shared decision contract limits the reason to 200 characters.
+    return with_count if len(with_count) <= 200 else reason
 
 
 def score_action(telemetry, incident_class, fields):
@@ -120,10 +154,10 @@ def score_action(telemetry, incident_class, fields):
 
     if incident_class == "PORT_SCAN":
         allowed_actions = ("DROP_IP", "RATE_LIMIT_IP")
-        trigger = "port_scan_burst"
+        prefixes = ("port_diversity:", "port_scan_burst:")
     else:
         allowed_actions = ("DROP_IP",)
-        trigger = "udp_53_spike"
+        prefixes = ("udp_53_spike:",)
 
     if action not in allowed_actions:
         return "no"
@@ -132,8 +166,11 @@ def score_action(telemetry, incident_class, fields):
     target = fields["target_ip"]
     if not target:
         return "no"
-    prefix = f"{trigger}:"
-    sources = {value[len(prefix):] for value in telemetry.anomaly_triggers if value.startswith(prefix)}
+    sources = {
+        value.split(":", 1)[1]
+        for value in telemetry.anomaly_triggers
+        if value.startswith(prefixes)
+    }
     sources.discard("")
     if len(sources) != 1:
         return "unknown"
