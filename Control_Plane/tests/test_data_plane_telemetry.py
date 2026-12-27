@@ -47,10 +47,13 @@ class DataPlaneTelemetryTests(unittest.TestCase):
         self.client = TestClient(app, base_url=GATEWAY_URL, follow_redirects=False)
         self.addCleanup(self.client.close)
         self.requests = []
+        self.post_bodies = []
         patches.enter_context(patch("qwen_agent.urlopen", side_effect=self.open_request))
 
     def open_request(self, request, *, timeout):
         """Bridge urllib to the in-process app and preserve HTTP failure semantics."""
+        if request.get_method() == "POST":
+            self.post_bodies.append(json.loads(request.data))
         response = self.client.request(
             request.get_method(), request.full_url, headers=dict(request.header_items()),
             content=request.data,
@@ -190,6 +193,14 @@ class DataPlaneTelemetryTests(unittest.TestCase):
     def test_in_scope_rate_limit_returns_dry_run(self):
         self.assert_rate_limit_response("10.77.4.73", "dry_run")
 
+    def test_post_preserves_null_when_telemetry_has_no_sample_id(self):
+        self.snapshot = self.snapshot.model_copy(update={"sample_id": None})
+        self.current.return_value = self.snapshot
+        self.assert_rate_limit_response("10.77.4.73", "dry_run", model_sample_id="model-sample")
+
+    def test_post_overrides_conflicting_model_sample_id(self):
+        self.assert_rate_limit_response("10.77.4.73", "dry_run", model_sample_id="model-sample")
+
     def test_protected_ip_retries_once_with_in_scope_target(self):
         self.assert_rate_limit_response("10.77.4.17", "dry_run", expect_correction=True)
 
@@ -271,15 +282,20 @@ class DataPlaneTelemetryTests(unittest.TestCase):
         self.assertTrue(result.dry_run)
         self.assertEqual(result.rejected_reason, "dry_run")
 
-    def assert_rate_limit_response(self, target_ip: str, reason: str, *, expect_correction: bool = False) -> None:
+    def assert_rate_limit_response(
+        self, target_ip: str, reason: str, *, expect_correction: bool = False,
+        model_sample_id: str | None = None,
+    ) -> None:
         policy = {"lan": "10.77.4.0/24", "gateway_ip": "10.77.4.1", "client_ip": "10.77.4.17"}
         decision = ContainmentDecision(
             attack_class="PORT_SCAN", action="RATE_LIMIT_IP", target_ip=target_ip,
-            protocol="tcp", reason="Offline rate-limit decision.",
+            protocol="tcp", reason="Offline rate-limit decision.", sample_id=model_sample_id,
         )
         self.decide.return_value = decision
         correction_target = "10.77.4.73"
-        correct = Mock(return_value=decision.model_copy(update={"target_ip": correction_target}))
+        correct = Mock(return_value=decision.model_copy(update={
+            "target_ip": correction_target, "sample_id": "correction-sample",
+        }))
         with (
             patch.dict(os.environ, {"ALLOW_LIVE_CHANGES": "0", "TEST_VM_IP": correction_target}),
             patch.object(app.state, "policy", policy, create=True),
@@ -305,6 +321,10 @@ class DataPlaneTelemetryTests(unittest.TestCase):
         expected_requests = [("GET", "/telemetry", 200)] + [("POST", "/enforce", 200)] * len(expected_targets)
         self.assertEqual(self.requests, expected_requests)
         self.assertEqual([call.args[0].target_ip for call in enforce.call_args_list], expected_targets)
+        self.assertEqual(
+            [body["sample_id"] for body in self.post_bodies],
+            [self.snapshot.sample_id] * len(expected_targets),
+        )
         ssh.assert_not_called()
         self.assertFalse(result.applied)
         self.assertTrue(result.dry_run)

@@ -75,6 +75,7 @@ def run_cycle(
     if session is not None and not session.claim_snapshot(*snapshot_identity):
         return DuplicateSnapshot(*snapshot_identity)
 
+    sample_id = telemetry.sample_id
     retain_snapshot = False
     try:
         decision = _validate_decision(decide(telemetry))
@@ -82,7 +83,9 @@ def run_cycle(
             response = EnforceResponse(applied=False, rejected_reason="no_action_needed")
             retain_snapshot = True
             return response
-        enforcement_request = _enforcement_request(gateway_url, decision, bearer_token=bearer_token)
+        enforcement_request = _enforcement_request(
+            gateway_url, decision, sample_id=sample_id, bearer_token=bearer_token,
+        )
 
         # A POST error may leave the enforcement outcome unknown.
         retain_snapshot = True
@@ -106,7 +109,9 @@ def run_cycle(
         if not _requires_enforcement(replacement):
             return response
 
-        return _enforce(_enforcement_request(gateway_url, replacement, bearer_token=bearer_token))
+        return _enforce(_enforcement_request(
+            gateway_url, replacement, sample_id=sample_id, bearer_token=bearer_token,
+        ))
     finally:
         if session is not None:
             if retain_snapshot:
@@ -133,11 +138,14 @@ def _requires_enforcement(decision: ContainmentDecision) -> bool:
 
 
 def _enforcement_request(
-    gateway_url: str, decision: ContainmentDecision, *, bearer_token: str | None = None
+    gateway_url: str, decision: ContainmentDecision, *, sample_id: str | None,
+    bearer_token: str | None = None,
 ) -> Request:
+    """Bind the outgoing decision to the sample originally read for this cycle."""
+    bound_decision = ContainmentDecision.model_validate(dict(decision, sample_id=sample_id), strict=True)
     request = Request(
         f"{gateway_url}/enforce",
-        data=decision.model_dump_json().encode("utf-8"),
+        data=bound_decision.model_dump_json().encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",
     )
