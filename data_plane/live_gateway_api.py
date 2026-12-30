@@ -1,12 +1,16 @@
 """Single-worker gateway for live IoTGoat telemetry."""
 from contextlib import asynccontextmanager
 import hmac
+import logging
 import os
 from pathlib import Path
 import threading
 import time
-from fastapi import Depends, FastAPI, Header, HTTPException
+from uuid import UUID
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi.concurrency import run_in_threadpool
 from shared.contract import TelemetryBundle, ContainmentDecision, EnforceResponse
+from . import audit
 from .collector import GatewayCollector, LAN_IP, MAX_AGE
 from .response import respond
 from .review import analyze, policy_file
@@ -80,3 +84,19 @@ def get_analysis():
 @app.post("/enforce", response_model=EnforceResponse)
 def enforce_policy(decision: ContainmentDecision) -> EnforceResponse:
     return respond(decision, collector.current, app.state.policy)
+
+
+@app.put("/audit/events/{event_id}")
+async def put_audit_event(event_id: UUID, request: Request) -> Response:
+    """Validate and store the controller's original audit bytes."""
+    body = await request.body()
+    try:
+        await run_in_threadpool(audit.save_record, event_id, body)
+    except audit.AuditConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, "Invalid audit record") from exc
+    except OSError as exc:
+        logging.warning("Gateway audit unavailable (%s)", type(exc).__name__)
+        raise HTTPException(503, "Gateway audit unavailable") from exc
+    return Response(status_code=200)

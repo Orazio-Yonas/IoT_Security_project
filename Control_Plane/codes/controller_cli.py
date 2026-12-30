@@ -14,6 +14,7 @@ from pydantic import ValidationError
 
 from check_ollama_model import decide
 from contract import ContainmentDecision, TelemetryBundle
+from controller_audit import ControllerAudit
 from qwen_agent import ControllerSession, DuplicateSnapshot, run_cycle
 
 
@@ -83,10 +84,11 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(str(error))
 
     session = ControllerSession()
+    audit = ControllerAudit(gateway_url, token)
     try:
         while True:
             try:
-                result = run_cycle(gateway_url, decide_for_poll, session=session, bearer_token=token)
+                result = run_cycle(gateway_url, decide_for_poll, session=session, bearer_token=token, audit=audit)
             except HTTPError as error:
                 if error.code == 401:
                     print("Gateway authentication failed (HTTP 401). Check API_TOKEN.", file=sys.stderr)

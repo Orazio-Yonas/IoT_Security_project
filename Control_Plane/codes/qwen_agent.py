@@ -1,10 +1,13 @@
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
+import json
 from threading import Lock
 from urllib.request import Request, urlopen
+from uuid import uuid4
 
 from contract import ContainmentDecision, EnforceResponse, TelemetryBundle
+from controller_audit import ControllerAudit
 
 
 REQUEST_TIMEOUT_SECONDS = 5
@@ -62,6 +65,7 @@ def run_cycle(
     *,
     session: ControllerSession | None = None,
     bearer_token: str | None = None,
+    audit: ControllerAudit | None = None,
 ) -> EnforceResponse | DuplicateSnapshot:
     """Run one cycle with optional gateway authentication and snapshot deduplication."""
     gateway_url = gateway_url.rstrip("/")
@@ -76,12 +80,38 @@ def run_cycle(
         return DuplicateSnapshot(*snapshot_identity)
 
     sample_id = telemetry.sample_id
+    audit_records = []
+    audit_fields = {
+        "schema_version": 2, "decision_cycle_id": str(uuid4()), "sample_id": sample_id,
+        "telemetry": telemetry.model_dump(mode="json"),
+    } if audit is not None else {}
+
+    def enforce(request: Request, attempt: int) -> EnforceResponse:
+        if audit is None:
+            return _enforce(request)
+        outcome = None
+        try:
+            outcome = _enforce(request)
+            return outcome
+        finally:
+            audit_records.append(dict(
+                audit_fields, audit_event_id=str(uuid4()), attempt=attempt, decision=json.loads(request.data),
+                client_outcome="response_received" if outcome is not None else "response_unknown",
+                enforce_response=outcome.model_dump(mode="json") if outcome is not None else None,
+            ))
+
     retain_snapshot = False
     try:
         decision = _validate_decision(decide(telemetry))
         if not _requires_enforcement(decision):
             response = EnforceResponse(applied=False, rejected_reason="no_action_needed")
             retain_snapshot = True
+            if audit is not None:
+                audit_records.append(dict(
+                    audit_fields, audit_event_id=str(uuid4()), attempt=None,
+                    client_outcome="no_enforcement", enforce_response=None,
+                    decision=dict(decision.model_dump(mode="json"), sample_id=sample_id),
+                ))
             return response
         enforcement_request = _enforcement_request(
             gateway_url, decision, sample_id=sample_id, bearer_token=bearer_token,
@@ -89,7 +119,7 @@ def run_cycle(
 
         # A POST error may leave the enforcement outcome unknown.
         retain_snapshot = True
-        response = _enforce(enforcement_request)
+        response = enforce(enforcement_request, 1)
         if (
             correct is None
             or response.applied
@@ -109,15 +139,19 @@ def run_cycle(
         if not _requires_enforcement(replacement):
             return response
 
-        return _enforce(_enforcement_request(
+        return enforce(_enforcement_request(
             gateway_url, replacement, sample_id=sample_id, bearer_token=bearer_token,
-        ))
+        ), 2)
     finally:
         if session is not None:
             if retain_snapshot:
                 session.complete_snapshot(*snapshot_identity)
             else:
                 session.release_snapshot(*snapshot_identity)
+        # Audit uploads run after the cycle so they cannot delay a protected-IP correction.
+        if audit is not None:
+            for record in audit_records:
+                audit.save_and_mirror(record, timeout=REQUEST_TIMEOUT_SECONDS)
 
 
 def _validate_decision(decision: ContainmentDecision) -> ContainmentDecision:

@@ -2,6 +2,8 @@ import os
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from io import BytesIO, StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import call, patch
 from urllib.error import HTTPError
 
@@ -26,6 +28,22 @@ class ControllerCliTests(unittest.TestCase):
         )
         self.stdout = StringIO()
         self.stderr = StringIO()
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = patch("controller_audit.ROOT", Path(directory.name))
+        root.start()
+        self.addCleanup(root.stop)
+
+        def accepted_audit(request, *, timeout):
+            self.assertEqual(request.get_method(), "PUT")
+            self.assertEqual(request.get_header("Authorization"), f"Bearer {self.token}")
+            response = BytesIO()
+            response.status = 200
+            return response
+
+        transport = patch("controller_audit.urlopen", side_effect=accepted_audit)
+        self.audit_requests = transport.start()
+        self.addCleanup(transport.stop)
 
     def run_cli(self):
         with redirect_stdout(self.stdout), redirect_stderr(self.stderr):
@@ -114,6 +132,7 @@ class ControllerCliTests(unittest.TestCase):
             self.assertEqual(self.run_cli(), 0)
 
         self.assertEqual(methods, ["GET", "POST", "GET"])
+        self.audit_requests.assert_called_once()
         decide.assert_called_once_with(self.telemetry)
         self.assertEqual(wait.call_args_list, [call(0.5)] * 2)
         self.assertIn("Duplicate snapshot skipped.", self.stdout.getvalue())

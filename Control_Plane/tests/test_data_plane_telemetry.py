@@ -8,14 +8,18 @@ from contextlib import ExitStack
 from io import BytesIO
 from pathlib import Path
 from secrets import token_hex
+from tempfile import TemporaryDirectory
 from threading import Event
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
+from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
 from check_ollama_model import decide
 from contract import ContainmentDecision, EnforceResponse, TelemetryBundle
+from controller_audit import ControllerAudit
+from data_plane import audit
 from data_plane.live_gateway_api import app, collector, respond
 from qwen_agent import ControllerSession, DuplicateSnapshot, run_cycle
 from shared.contract import TelemetryBundle as GatewayTelemetryBundle
@@ -42,6 +46,9 @@ class DataPlaneTelemetryTests(unittest.TestCase):
         self.addCleanup(patches.close)
         patches.enter_context(patch.dict(os.environ, {"API_TOKEN": self.token}))
         self.current = patches.enter_context(patch.object(collector, "current", return_value=self.snapshot))
+        audit_directory = patches.enter_context(TemporaryDirectory())
+        self.audit_root = Path(audit_directory)
+        patches.enter_context(patch.object(audit, "ROOT", self.audit_root))
 
         # Entering TestClient as a context manager would run the live app's lifespan.
         self.client = TestClient(app, base_url=GATEWAY_URL, follow_redirects=False)
@@ -49,6 +56,7 @@ class DataPlaneTelemetryTests(unittest.TestCase):
         self.requests = []
         self.post_bodies = []
         patches.enter_context(patch("qwen_agent.urlopen", side_effect=self.open_request))
+        patches.enter_context(patch("controller_audit.urlopen", side_effect=self.open_request))
 
     def open_request(self, request, *, timeout):
         """Bridge urllib to the in-process app and preserve HTTP failure semantics."""
@@ -60,9 +68,129 @@ class DataPlaneTelemetryTests(unittest.TestCase):
         )
         self.requests.append((request.get_method(), response.request.url.path, response.status_code))
         body = BytesIO(response.content)
+        body.status = response.status_code
         if response.status_code >= 400:
             raise HTTPError(request.full_url, response.status_code, response.reason_phrase, response.headers, body)
         return body
+
+    def controller_audit(self):
+        return ControllerAudit(GATEWAY_URL, self.token, root=self.audit_root / "controller")
+
+    def mirrored_records(self, mirror, *, expected_posts):
+        local = {path.name: path.read_bytes() for path in mirror.directory.glob("*.json")}
+        remote = {
+            path.name: path.read_bytes() for path in (self.audit_root / "data-plane").glob("*.json")
+        }
+        self.assertEqual(local, remote)
+        self.assertEqual(len(self.post_bodies), expected_posts)
+        return sorted((json.loads(body) for body in local.values()), key=lambda record: record["attempt"] or 0)
+
+    def test_controller_mirrors_no_action_and_accepts_identical_resend(self):
+        mirror = self.controller_audit()
+        with patch("data_plane.live_gateway_api.respond") as enforce:
+            result = run_cycle(GATEWAY_URL, self.decide, bearer_token=self.token, audit=mirror)
+            saved, = mirror.directory.glob("*.json")
+            self.assertTrue(mirror.mirror(saved.stem, timeout=1))
+        enforce.assert_not_called()
+        self.assertEqual(result.rejected_reason, "no_action_needed")
+        record, = self.mirrored_records(mirror, expected_posts=0)
+        self.assertEqual(record["client_outcome"], "no_enforcement")
+        self.assertIsNone(record["attempt"])
+        self.assertIsNone(record["enforce_response"])
+        self.assertEqual([method for method, _, _ in self.requests], ["GET", "PUT", "PUT"])
+
+    def test_controller_mirrors_dry_run_using_the_original_snapshot(self):
+        mirror = self.controller_audit()
+        decision = ContainmentDecision(
+            attack_class="DNS_DOS", action="NO_ACTION", restart_dnsmasq=True, reason="Offline DNS test.",
+        )
+
+        def decide_before_rollover(telemetry):
+            self.current.return_value = telemetry.model_copy(update={"sample_id": "newer-sample"})
+            return decision
+
+        with (
+            patch.dict(os.environ, {"ALLOW_LIVE_CHANGES": "0"}),
+            patch.object(app.state, "policy", {}, create=True),
+            patch("data_plane.response.connection", side_effect=AssertionError("Unexpected SSH connection")) as ssh,
+        ):
+            result = run_cycle(GATEWAY_URL, decide_before_rollover, bearer_token=self.token, audit=mirror)
+        ssh.assert_not_called()
+        record, = self.mirrored_records(mirror, expected_posts=1)
+        self.assertEqual(record["telemetry"], self.snapshot.model_dump(mode="json"))
+        self.assertEqual(record["decision"], self.post_bodies[0])
+        self.assertEqual(record["enforce_response"], result.model_dump(mode="json"))
+        self.assertEqual(result.rejected_reason, "dry_run")
+
+    def test_controller_mirrors_both_corrected_attempts_in_one_cycle(self):
+        mirror = self.controller_audit()
+        policy = {"lan": "10.77.4.0/24", "gateway_ip": "10.77.4.1", "client_ip": "10.77.4.17"}
+        first = ContainmentDecision(
+            attack_class="PORT_SCAN", action="RATE_LIMIT_IP", target_ip="10.77.4.17", reason="Offline rate limit.",
+        )
+        correction = Mock(return_value=first.model_copy(update={"target_ip": "10.77.4.73"}))
+        with (
+            patch.dict(os.environ, {"ALLOW_LIVE_CHANGES": "0", "TEST_VM_IP": "10.77.4.73"}),
+            patch.object(app.state, "policy", policy, create=True),
+            patch("data_plane.response.connection", side_effect=AssertionError("Unexpected SSH connection")) as ssh,
+        ):
+            run_cycle(GATEWAY_URL, lambda _: first, correction, bearer_token=self.token, audit=mirror)
+        ssh.assert_not_called()
+        correction.assert_called_once()
+        first_record, second_record = self.mirrored_records(mirror, expected_posts=2)
+        self.assertNotEqual(first_record["audit_event_id"], second_record["audit_event_id"])
+        self.assertEqual(first_record["decision_cycle_id"], second_record["decision_cycle_id"])
+        self.assertEqual([first_record["attempt"], second_record["attempt"]], [1, 2])
+        self.assertEqual([first_record["decision"], second_record["decision"]], self.post_bodies)
+        self.assertEqual([first_record["telemetry"], second_record["telemetry"]], [self.snapshot.model_dump()] * 2)
+        self.assertEqual(first_record["enforce_response"]["rejected_reason"], "protected_ip")
+        self.assertEqual(second_record["enforce_response"]["rejected_reason"], "dry_run")
+        self.assertEqual([method for method, _, _ in self.requests], ["GET", "POST", "POST", "PUT", "PUT"])
+
+    def test_controller_mirrors_unknown_response_even_when_gateway_finishes_late(self):
+        mirror = self.controller_audit()
+        self.decide.return_value = ContainmentDecision(
+            attack_class="DNS_DOS", action="NO_ACTION", restart_dnsmasq=True, reason="Offline DNS test.",
+        )
+        started = Event()
+        release = Event()
+        requests = []
+
+        def hold_enforcement(*args):
+            started.set()
+            self.assertTrue(release.wait(5))
+            return respond(*args)
+
+        with (
+            ThreadPoolExecutor(max_workers=1) as executor,
+            patch.dict(os.environ, {"ALLOW_LIVE_CHANGES": "0"}),
+            patch.object(app.state, "policy", {}, create=True),
+            patch("data_plane.response.connection", side_effect=AssertionError("Unexpected SSH connection")) as ssh,
+            patch("data_plane.live_gateway_api.respond", side_effect=hold_enforcement) as enforce,
+        ):
+            def timeout_while_post_is_running(request, *, timeout):
+                if request.get_method() == "POST":
+                    requests.append(executor.submit(self.open_request, request, timeout=timeout))
+                    self.assertTrue(started.wait(5))
+                    raise TimeoutError("offline timeout")
+                return self.open_request(request, timeout=timeout)
+
+            try:
+                with patch("qwen_agent.urlopen", side_effect=timeout_while_post_is_running):
+                    with self.assertRaises(TimeoutError):
+                        run_cycle(GATEWAY_URL, self.decide, bearer_token=self.token, audit=mirror)
+                record, = self.mirrored_records(mirror, expected_posts=1)
+                self.assertEqual(record["client_outcome"], "response_unknown")
+                self.assertIsNone(record["enforce_response"])
+            finally:
+                release.set()
+            gateway_response = json.load(requests[0].result(timeout=5))
+            self.assertEqual(gateway_response["rejected_reason"], "dry_run")
+            self.assertTrue(mirror.mirror(record["audit_event_id"], timeout=1))
+        enforce.assert_called_once()
+        ssh.assert_not_called()
+        self.assertEqual(self.mirrored_records(mirror, expected_posts=1), [record])
+        self.assertEqual([status for method, _, status in self.requests if method == "PUT"], [200, 200])
 
     def test_authenticated_snapshot_reaches_decision_callback(self):
         result = run_cycle(GATEWAY_URL, self.decide, bearer_token=self.token)
@@ -72,6 +200,91 @@ class DataPlaneTelemetryTests(unittest.TestCase):
         self.current.assert_called_once_with()
         self.assertEqual(result, EnforceResponse(applied=False, rejected_reason="no_action_needed"))
         self.assertEqual(self.requests, [("GET", "/telemetry", 200)])
+
+    def test_gateway_audit_authentication_exact_replay_and_conflict(self):
+        body = self.no_action_audit_record()
+        route = f"/audit/events/{body['audit_event_id']}"
+        payload = json.dumps(body, indent=2).encode()
+        legacy = self.audit_root / "data-plane.jsonl"
+        legacy.write_bytes(b'{"historical": true}\n')
+        with patch("data_plane.live_gateway_api.respond") as enforce:
+            self.assertEqual(self.client.put(route, content=payload).status_code, 401)
+            first = self.client.put(route, content=payload, headers=self.audit_headers())
+            repeated = self.client.put(route, content=payload, headers=self.audit_headers())
+            conflicting = self.client.put(route, content=payload + b"\n", headers=self.audit_headers())
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(repeated.status_code, 200)
+        self.assertEqual(conflicting.status_code, 409)
+        saved, = (self.audit_root / "data-plane").glob("*.json")
+        self.assertEqual(saved.read_bytes(), payload)
+        self.assertEqual(legacy.read_bytes(), b'{"historical": true}\n')
+        enforce.assert_not_called()
+        self.current.assert_not_called()
+
+    def test_gateway_rejects_an_invalid_audit_record_without_saving_it(self):
+        body = self.no_action_audit_record()
+        route = f"/audit/events/{body['audit_event_id']}"
+        wrong_id = self.client.put(route, json=dict(body, audit_event_id=str(uuid4())), headers=self.audit_headers())
+        wrong_outcome = self.client.put(route, json=dict(body, client_outcome="response_unknown"),
+                                        headers=self.audit_headers())
+        self.assertEqual(wrong_id.status_code, 422)
+        self.assertEqual(wrong_outcome.status_code, 422)
+        self.assertEqual(list(self.audit_root.iterdir()), [])
+
+    def test_gateway_audit_rejects_credential_in_telemetry(self):
+        body = self.no_action_audit_record()
+        body["telemetry"]["recent_logs"] = [f"Test credential {self.token}"]
+        response = self.client.put(f"/audit/events/{body['audit_event_id']}", json=body, headers=self.audit_headers())
+        self.assertEqual(response.status_code, 422)
+        self.assertNotIn(self.token, response.text)
+        self.assertEqual(list(self.audit_root.iterdir()), [])
+
+    def test_failed_mirror_keeps_local_record_and_resends_only_the_audit_put(self):
+        mirror = self.controller_audit()
+        self.decide.return_value = ContainmentDecision(
+            attack_class="DNS_DOS", action="NO_ACTION", restart_dnsmasq=True, reason="Offline DNS test.",
+        )
+
+        def fail_mirror_write(event_id, payload):
+            self.assertEqual((mirror.directory / f"{event_id}.json").read_bytes(), payload)
+            raise OSError("test write failure")
+
+        with (
+            patch.dict(os.environ, {"ALLOW_LIVE_CHANGES": "0"}),
+            patch.object(app.state, "policy", {}, create=True),
+            patch("data_plane.response.connection", side_effect=AssertionError("Unexpected SSH connection")) as ssh,
+            patch("data_plane.live_gateway_api.respond", wraps=respond) as enforce,
+        ):
+            with patch.object(audit, "save_record", side_effect=fail_mirror_write), self.assertLogs() as messages:
+                result = run_cycle(GATEWAY_URL, self.decide, bearer_token=self.token, audit=mirror)
+            saved, = mirror.directory.glob("*.json")
+            self.assertIn(saved.stem, " ".join(messages.output))
+            self.assertFalse((self.audit_root / "data-plane").exists())
+            self.assertTrue(mirror.mirror(saved.stem, timeout=1))
+        enforce.assert_called_once()
+        ssh.assert_not_called()
+        record, = self.mirrored_records(mirror, expected_posts=1)
+        self.assertEqual(record["enforce_response"], result.model_dump(mode="json"))
+        self.assertEqual([status for method, _, status in self.requests if method == "PUT"], [503, 200])
+
+    def audit_headers(self):
+        return {"Authorization": f"Bearer {self.token}"}
+
+    def no_action_audit_record(self):
+        decision = ContainmentDecision(
+            attack_class="BENIGN", action="NO_ACTION", reason="Offline audit test.", sample_id=self.snapshot.sample_id,
+        )
+        return {
+            "schema_version": 2,
+            "audit_event_id": str(uuid4()),
+            "decision_cycle_id": str(uuid4()),
+            "attempt": None,
+            "sample_id": self.snapshot.sample_id,
+            "telemetry": self.snapshot.model_dump(mode="json"),
+            "decision": decision.model_dump(mode="json"),
+            "client_outcome": "no_enforcement",
+            "enforce_response": None,
+        }
 
     def test_missing_token_stops_cycle(self):
         with self.assertRaises(HTTPError) as error:
