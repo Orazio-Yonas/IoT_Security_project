@@ -10,6 +10,40 @@ import tempfile
 import time
 
 
+ARP_COMPLETE = 0x2
+
+
+def observed_gateway_mac(gateway: str) -> str | None:
+    """Return the MAC this Linux client associates with the gateway IP."""
+    try:
+        table = Path("/proc/net/arp").read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+    observed_macs: set[str] = set()
+    for row in table.splitlines()[1:]:  # Skip the column headings.
+        columns = row.split()
+        if len(columns) < 6:
+            continue
+        # Keep hardware_type visible to show the column layout. It is unused in this lookup.
+        neighbor_ip, hardware_type, flags_hex, mac_address = columns[:4]
+        if neighbor_ip != gateway:
+            continue
+
+        try:
+            flags = int(flags_hex, 16)
+        except ValueError:
+            continue
+        # The completion bit means Linux has resolved a MAC for this IP.
+        if flags & ARP_COMPLETE:
+            observed_macs.add(mac_address.lower())
+
+    # Missing entries and conflicting MACs both leave the observation unknown.
+    if len(observed_macs) != 1:
+        return None
+    return observed_macs.pop()
+
+
 def measure(name, expected, gateway):
     stamp = time.time()
     try:
@@ -26,7 +60,9 @@ def measure(name, expected, gateway):
         http_ok = False
     finally:
         connection.close()
-    return dict(timestamp=stamp, gateway_ip=gateway, dns_ok=dns_ok, http_ok=http_ok)
+    arp_observed_at = time.time()
+    return dict(timestamp=stamp, gateway_ip=gateway, dns_ok=dns_ok, http_ok=http_ok,
+                gateway_arp_mac=observed_gateway_mac(gateway), arp_observed_at=arp_observed_at)
 
 
 def publish(path, result):

@@ -19,7 +19,9 @@ from fastapi.testclient import TestClient
 from check_ollama_model import decide
 from contract import ContainmentDecision, EnforceResponse, TelemetryBundle
 from controller_audit import ControllerAudit
-from data_plane import audit
+from data_plane import audit, client_probe
+from data_plane.collector import COMMANDS, GatewayCollector
+from data_plane.review import policy_file
 from data_plane.live_gateway_api import app, collector, respond
 from qwen_agent import ControllerSession, DuplicateSnapshot, run_cycle
 from shared.contract import TelemetryBundle as GatewayTelemetryBundle
@@ -200,6 +202,136 @@ class DataPlaneTelemetryTests(unittest.TestCase):
         self.current.assert_called_once_with()
         self.assertEqual(result, EnforceResponse(applied=False, rejected_reason="no_action_needed"))
         self.assertEqual(self.requests, [("GET", "/telemetry", 200)])
+
+    def test_arp_context_contract_accepts_legacy_telemetry(self):
+        telemetry = json.loads(SNAPSHOT_PATH.read_text(encoding="utf-8"))["telemetry"]
+        self.assertNotIn("arp_context", telemetry)
+        for contract in (GatewayTelemetryBundle, TelemetryBundle):
+            with self.subTest(contract=contract.__module__):
+                self.assertIsNone(contract.model_validate(telemetry, strict=True).arp_context)
+
+    def test_arp_context_contract_round_trips_through_telemetry(self):
+        arp_context = {
+            "client_ip": "192.168.1.100",
+            "gateway_cache_for_client": {
+                "status": "match",
+                "expected_mac": "00:0c:29:f9:56:bc",
+                "observed_macs": ["00:0c:29:f9:56:bc"],
+            },
+            "client_cache_for_gateway": {
+                "status": "mismatch",
+                "expected_mac": "00:0c:29:8e:17:f3",
+                "observed_macs": ["00:0c:29:e0:8c:66"],
+                "observed_at": self.snapshot.timestamp,
+            },
+        }
+        gateway_sample = GatewayTelemetryBundle.model_validate(
+            {**self.snapshot.model_dump(), "arp_context": arp_context}, strict=True,
+        )
+        self.current.return_value = gateway_sample
+
+        run_cycle(GATEWAY_URL, self.decide, bearer_token=self.token)
+
+        self.decide.assert_called_once()
+        received_sample = self.decide.call_args.args[0]
+        self.assertEqual(received_sample.arp_context.model_dump(exclude_none=True), arp_context)
+        self.assertEqual(
+            GatewayTelemetryBundle.model_validate_json(received_sample.model_dump_json(), strict=True),
+            gateway_sample,
+        )
+        self.assertEqual(self.requests, [("GET", "/telemetry", 200)])
+
+    def test_arp_context_collection_keeps_cache_results_independent(self):
+        stamp = self.snapshot.timestamp
+        gateway_ip, client_ip = "192.168.1.1", "192.168.1.100"
+        gateway_mac, client_mac, other_mac = "00:0c:29:8e:17:f3", "00:0c:29:f9:56:bc", "00:0c:29:e0:8c:66"
+        policy_path = self.audit_root / "policy.json"
+        policy_path.write_text(json.dumps({
+            "gateway_ip": gateway_ip, "client_ip": client_ip, "lan": "192.168.1.0/24",
+            "client_mac": client_mac, "gateway_mac": gateway_mac, "dns_rules": [],
+            "approved_rows": [], "min_queries": 4, "reply_floor": 0.75,
+        }), encoding="utf-8")
+        policy = policy_file(policy_path)
+        cases = (
+            ("normal", client_mac, gateway_mac, 0, ("match", "match")),
+            ("gateway mismatch", other_mac, gateway_mac, 0, ("mismatch", "match")),
+            ("client mismatch", client_mac, other_mac, 0, ("match", "mismatch")),
+            ("both mismatch", other_mac, other_mac, 0, ("mismatch", "mismatch")),
+            ("client file missing", other_mac, None, 0, ("mismatch", "unknown")),
+            ("client observation stale", client_mac, other_mac, -9, ("match", "unknown")),
+            ("client observation in future", client_mac, other_mac, 3, ("match", "unknown")),
+            ("only gateway usable", other_mac, other_mac, -9, ("mismatch", "unknown")),
+            ("only client usable", None, other_mac, 0, ("unknown", "mismatch")),
+        )
+        headers = {"Authorization": f"Bearer {self.token}"}
+        for index, (name, gateway_saw, client_saw, offset, expected) in enumerate(cases):
+            with self.subTest(case=name):
+                path = self.audit_root / f"client-{index}.json"
+                if client_saw is not None:
+                    client_probe.publish(path, {
+                        "gateway_ip": gateway_ip, "timestamp": stamp - 10,
+                        "dns_ok": False, "http_ok": False,
+                        "gateway_arp_mac": client_saw, "arp_observed_at": stamp + offset,
+                    })
+                arp_header = "IP address HW type Flags HW address Mask Device"
+                arp = (0, f"{arp_header}\n{client_ip} 0x1 0x2 {gateway_saw} * br-lan")
+                readings = {
+                    COMMANDS["arp"]: arp if gateway_saw else (1, ""),
+                    COMMANDS["conntrack"]: (0, ""),
+                    COMMANDS["upnp"]: (0, "Chain MINIUPNPD\ntarget proto opt"),
+                    COMMANDS["dnsmasq"]: (0, "123"),
+                    COMMANDS["logs"]: (0, ""),
+                }
+
+                with (
+                    patch.dict(os.environ, {"CLIENT_HEALTH_FILE": str(path)}),
+                    patch("data_plane.collector.connection"),
+                    patch("data_plane.collector.time.time", return_value=stamp),
+                    patch("data_plane.collector.execute", side_effect=lambda _, command: readings[command]),
+                ):
+                    sample = GatewayCollector().collect_once(policy=policy)
+
+                self.current.return_value = sample
+                with patch.object(app.state, "policy", policy, create=True):
+                    telemetry = self.client.get("/telemetry", headers=headers)
+                    analysis = self.client.get("/analysis", headers=headers)
+                self.assertEqual(telemetry.status_code, 200)
+                self.assertEqual(analysis.status_code, 200)
+                self.assertEqual(analysis.json()["sample_id"], sample.sample_id)
+                self.assertEqual(telemetry.json()["anomaly_triggers"], [])
+                context = TelemetryBundle.model_validate_json(telemetry.content, strict=True).arp_context
+                checks = (context.gateway_cache_for_client, context.client_cache_for_gateway)
+                self.assertEqual(tuple(check.status for check in checks), expected)
+                if expected[1] == "unknown":
+                    self.assertEqual(checks[1].observed_macs, [])
+                expected_flags = sorted(
+                    flag for status, flag in zip(expected, ("client_mac_mismatch", "gateway_mac_mismatch"))
+                    if status == "mismatch"
+                )
+                self.assertEqual(analysis.json()["flags"], expected_flags)
+
+    def test_arp_context_client_probe_reads_completed_gateway_entry(self):
+        arp_table = (
+            "IP address HW type Flags HW address Mask Device\n"
+            "192.168.1.1 0x1 0x0 00:00:00:00:00 * eth0\n"
+            "192.168.1.1 0x1 invalid 00:0c:29:e0:8c:66 * eth0\n"
+            "192.168.1.1 0x1 0x2 00:0c:29:8e:17:f3 * eth0\n"
+            "192.168.1.100 0x1 0x2 00:0c:29:f9:56:bc * eth0\n"
+        )
+        with (
+            patch("data_plane.client_probe.Path.read_text", return_value=arp_table),
+            patch("data_plane.client_probe.socket.getaddrinfo", side_effect=OSError),
+            patch("data_plane.client_probe.http.client.HTTPConnection") as http,
+            patch("data_plane.client_probe.time.time", side_effect=[1000.0, 1002.0]),
+        ):
+            http.return_value.request.side_effect = OSError
+            sample = client_probe.measure("lab.test", "192.168.1.1", "192.168.1.1")
+
+        self.assertEqual(sample["timestamp"], 1000.0)
+        self.assertEqual(sample["arp_observed_at"], 1002.0)
+        self.assertEqual(sample["gateway_arp_mac"], "00:0c:29:8e:17:f3")
+        self.assertFalse(sample["dns_ok"])
+        self.assertFalse(sample["http_ok"])
 
     def test_gateway_audit_authentication_exact_replay_and_conflict(self):
         body = self.no_action_audit_record()
@@ -464,6 +596,130 @@ class DataPlaneTelemetryTests(unittest.TestCase):
         chat.assert_called_once()
         self.assertEqual(self.requests, [("GET", "/telemetry", 200)])
         self.assertEqual(result, EnforceResponse(applied=False, rejected_reason="no_action_needed"))
+
+    def test_qwen_arp_observations_do_not_request_enforcement(self):
+        benign = ContainmentDecision(attack_class="BENIGN", action="NO_ACTION", reason="Normal traffic.")
+        arp = ContainmentDecision(attack_class="ARP_MITM", action="NO_ACTION", reason="Model ARP claim.")
+        restart = ContainmentDecision(
+            attack_class="DNS_DOS", action="NO_ACTION", restart_dnsmasq=True, reason="Unsupported restart.",
+        )
+        rate_limit = ContainmentDecision(
+            attack_class="PORT_SCAN", action="RATE_LIMIT_IP", target_ip="192.168.1.200",
+            protocol="tcp", reason="Unsupported port-scan action.",
+        )
+        cases = (
+            ("normal", ("match", "match"), benign, "BENIGN", ()),
+            ("gateway mismatch", ("mismatch", "match"), benign, "ARP_MITM", ("gateway cache",)),
+            ("client mismatch", ("match", "mismatch"), benign, "ARP_MITM", ("client cache",)),
+            ("both mismatch", ("mismatch", "mismatch"), benign, "ARP_MITM", ("gateway cache", "client cache")),
+            ("client unavailable", ("match", "unknown"), arp, "BENIGN", ()),
+            ("unsupported restart", ("match", "mismatch"), restart, "ARP_MITM", ("client cache",)),
+            ("unsupported firewall action", ("mismatch", "unknown"), rate_limit, "ARP_MITM", ("gateway cache",)),
+        )
+        for name, statuses, model_decision, expected_class, caches in cases:
+            with self.subTest(case=name):
+                self.current.return_value = self.with_arp_context(self.snapshot.model_dump(), *statuses)
+                decision, result = self.run_qwen_replay(model_decision)
+
+                self.assertEqual(self.requests, [("GET", "/telemetry", 200)])
+                self.assertEqual(result.rejected_reason, "no_action_needed")
+                self.assertEqual(decision["attack_class"], expected_class)
+                self.assertEqual(decision["action"], "NO_ACTION")
+                self.assertIsNone(decision["target_ip"])
+                self.assertFalse(decision["restart_dnsmasq"])
+                for cache in caches:
+                    self.assertIn(cache, decision["reason"].lower())
+                if caches:
+                    self.assertIn("suspected arp poisoning", decision["reason"].lower())
+
+    def test_qwen_arp_legacy_shared_mac_is_reported_as_an_anomaly(self):
+        self.current.return_value = GatewayTelemetryBundle.model_validate({
+            **self.snapshot.model_dump(),
+            "arp_table": [
+                {"ip": "192.168.1.100", "mac": "00:0c:29:f9:56:bc"},
+                {"ip": "192.168.1.200", "mac": "00:0c:29:f9:56:bc"},
+            ],
+        }, strict=True)
+        proposal = ContainmentDecision(attack_class="ARP_MITM", action="NO_ACTION", reason="Confirmed poisoning.")
+        decision, result = self.run_qwen_replay(proposal)
+
+        self.assertEqual(self.requests, [("GET", "/telemetry", 200)])
+        self.assertEqual(result.rejected_reason, "no_action_needed")
+        self.assertEqual(decision["attack_class"], "ARP_MITM")
+        self.assertIn("anomaly", decision["reason"])
+        self.assertNotIn("Confirmed", decision["reason"])
+
+    def test_qwen_arp_independent_dns_restart_and_firewall_action_take_priority(self):
+        dns_rate_limit = {
+            "action": "RATE_LIMIT_IP", "restart_dnsmasq": False, "target_ip": "10.77.4.118",
+            "protocol": "udp", "port": 53,
+        }
+        cases = (
+            ("dns_dos", {}, True),
+            ("dns_dos", dns_rate_limit, True),
+            ("dns_dos", {**dns_rate_limit, "port": 443}, False),
+            ("port_scan", {}, True),
+            ("port_scan", {"protocol": "udp"}, False),
+            ("port_scan", {"target_ip": "10.77.4.17"}, False),
+        )
+        for fixture_name, updates, expect_post in cases:
+            with self.subTest(fixture=fixture_name, decision_updates=updates):
+                fixture = json.loads((HELD_OUT_DIR / f"{fixture_name}.json").read_text(encoding="utf-8"))
+                self.current.return_value = self.with_arp_context(fixture["telemetry"], "match", "mismatch")
+                proposed = ContainmentDecision.model_validate({**fixture["expected_decision"], **updates}, strict=True)
+                test_vm_ip = "10.77.4.118" if fixture_name == "dns_dos" else "10.77.4.73"
+                decision, result = self.run_qwen_replay(proposed, test_vm_ip=test_vm_ip)
+
+                expected_requests = [("GET", "/telemetry", 200)]
+                if not expect_post:
+                    self.assertEqual(decision["attack_class"], "ARP_MITM")
+                    self.assertEqual(result.rejected_reason, "no_action_needed")
+                else:
+                    expected_requests.append(("POST", "/enforce", 200))
+                    self.assertEqual(decision["attack_class"], proposed.attack_class)
+                    self.assertEqual(decision["action"], proposed.action)
+                    self.assertEqual(decision["restart_dnsmasq"], proposed.restart_dnsmasq)
+                    self.assertEqual(decision["target_ip"], proposed.target_ip)
+                    self.assertEqual(result.rejected_reason, "dry_run")
+                self.assertEqual(self.requests, expected_requests)
+
+    def with_arp_context(self, telemetry: dict, gateway_status: str, client_status: str) -> GatewayTelemetryBundle:
+        """Attach cache results without changing the existing traffic or service evidence."""
+        checks = {}
+        for direction, status, expected in (
+            ("gateway_cache_for_client", gateway_status, "00:0c:29:f9:56:bc"),
+            ("client_cache_for_gateway", client_status, "00:0c:29:8e:17:f3"),
+        ):
+            observed = {"match": [expected], "mismatch": ["00:0c:29:e0:8c:66"], "unknown": []}
+            checks[direction] = {
+                "status": status, "expected_mac": expected, "observed_macs": observed[status],
+            }
+        context = {"client_ip": "10.77.4.17" if telemetry["gateway_ip"] == "10.77.4.1" else "192.168.1.100", **checks}
+        return GatewayTelemetryBundle.model_validate({**telemetry, "arp_context": context}, strict=True)
+
+    def run_qwen_replay(self, proposed: ContainmentDecision, *,
+                        test_vm_ip: str = "10.77.4.73") -> tuple[dict, EnforceResponse]:
+        """Run a stubbed model reply through the real dry-run API and controller."""
+        self.requests.clear()
+        audit_sink = Mock()
+        response = BytesIO(json.dumps({"message": {"content": proposed.model_dump_json()}}).encode())
+        policy = {"lan": "10.77.4.0/24", "gateway_ip": "10.77.4.1", "client_ip": "10.77.4.17"}
+        with (
+            patch.dict(os.environ, {"ALLOW_LIVE_CHANGES": "0", "TEST_VM_IP": test_vm_ip}),
+            patch.object(app.state, "policy", policy, create=True),
+            patch("data_plane.response.connection", side_effect=AssertionError("Unexpected SSH connection")),
+            patch("check_ollama_model.urlopen", return_value=response) as chat,
+        ):
+            result = run_cycle(GATEWAY_URL, decide, bearer_token=self.token, audit=audit_sink)
+
+        chat.assert_called_once()
+        audit_sink.save_and_mirror.assert_called_once()
+        record = audit_sink.save_and_mirror.call_args.args[0]
+        self.assertEqual(record["telemetry"]["arp_context"],
+                         self.current.return_value.model_dump(mode="json")["arp_context"])
+        self.assertEqual(record["client_outcome"],
+                         "no_enforcement" if result.rejected_reason == "no_action_needed" else "response_received")
+        return record["decision"], result
 
     def assert_dns_restart_reason(self, telemetry: dict, expected_reason: str) -> None:
         self.current.return_value = GatewayTelemetryBundle.model_validate(telemetry, strict=True)

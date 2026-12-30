@@ -10,15 +10,16 @@ def policy_file(path):
     conf = json.loads(Path(path).read_text(encoding="utf-8"))
     fields = {"gateway_ip", "client_ip", "client_mac", "lan", "dns_rules",
               "approved_rows", "min_queries", "reply_floor"}
-    if not isinstance(conf, dict) or set(conf) != fields:
+    if not isinstance(conf, dict) or set(conf) - {"gateway_mac"} != fields:
         raise ValueError("Check policy fields against config/lab.json")
     lan = IPv4Network(conf["lan"])
     gw, client = (IPv4Address(conf[k]) for k in ("gateway_ip", "client_ip"))
     if gw == client or any(ip not in lan or ip in (lan.network_address, lan.broadcast_address)
                            for ip in (gw, client)):
         raise ValueError("Gateway and client must be distinct LAN hosts")
-    if conf["client_mac"] is not None:
-        arp_dns_review.mac_address(conf["client_mac"])
+    for key in ("client_mac", "gateway_mac"):
+        if conf.get(key) is not None:
+            arp_dns_review.mac_address(conf[key])
     if not isinstance(conf["dns_rules"], list) or not all(isinstance(r, str) for r in conf["dns_rules"]):
         raise ValueError("DNS rules must be a list of name=address strings")
     if type(conf["min_queries"]) is not int or conf["min_queries"] <= 0:

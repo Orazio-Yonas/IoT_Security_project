@@ -1,15 +1,21 @@
 """Compare LAN address mappings and logged DNS answers against inventory."""
 from collections import defaultdict
 from ipaddress import IPv4Address, IPv4Network, ip_address
+import json
 import math
 import os
+from pathlib import Path
 import re
+
+from shared.contract import ARPCheck, ARPContext, TelemetryBundle
 
 # Only use explicit answer lines. An active dnsmasq process is not evidence
 # of correct DNS answers. Older log entries may be missing from recent_logs.
 ANSWER = re.compile(r"\bdnsmasq(?:\[\d+\])?:\s+(?:\d+\s+\S+\s+)?"
                     r"(?:reply|cached)\s+(\S+)\s+is\s+(\S+)\s*$", re.I)
 MAC = re.compile(r"[0-9a-f]{2}(?::[0-9a-f]{2}){5}")
+CLIENT_ARP_MAX_AGE = 8
+CLIENT_ARP_CLOCK_SKEW = 2
 
 
 def mac_address(value):
@@ -18,6 +24,57 @@ def mac_address(value):
             or int(value[:2], 16) & 1):
         raise ValueError("Expected a complete unicast MAC address")
     return value
+
+
+def arp_bindings(rows: list[dict[str, str]], network: IPv4Network) -> tuple[dict[IPv4Address, set[str]], list[str]]:
+    """Index valid bindings on the lab LAN, including rows without an interface."""
+    by_ip = defaultdict(set)
+    gaps = []
+    for row in rows:
+        try:
+            ip = IPv4Address(row["ip"])
+            if ip not in network or ip in (network.network_address, network.broadcast_address):
+                continue
+            mac = mac_address(row["mac"])
+        except (ValueError, KeyError, TypeError):
+            gaps.append("Skipped invalid or incomplete ARP entry.")
+            continue
+        by_ip[ip].add(mac)
+    return by_ip, gaps
+
+
+def compare_binding(expected_mac: str | None, observed_macs: list[str],
+                    observed_at: float | None = None) -> ARPCheck:
+    """Compare usable observations with one trusted address."""
+    expected = mac_address(expected_mac) if expected_mac is not None else None
+    status = "unknown"
+    if expected is not None and observed_macs:
+        status = "match" if observed_macs == [expected] else "mismatch"
+    return ARPCheck(status=status, expected_mac=expected, observed_macs=observed_macs, observed_at=observed_at)
+
+
+def gateway_arp_check(bundle: TelemetryBundle, client_ip: str, lan: str, expected_mac: str | None) -> ARPCheck:
+    """Compare the gateway's client binding when the ARP read succeeded."""
+    observed = []
+    if bundle.source_status.get("arp") == "ok":
+        by_ip, _ = arp_bindings(bundle.arp_table, IPv4Network(lan))
+        observed = sorted(by_ip.get(IPv4Address(client_ip), ()))
+    return compare_binding(expected_mac, observed)
+
+
+def client_arp_check(path: str | None, gateway_ip: str, expected_mac: str | None, timestamp: float) -> ARPCheck:
+    """Use only the configured client's fresh observation of this gateway."""
+    if path:
+        try:
+            health = json.loads(Path(path).read_text(encoding="utf-8"))
+            if isinstance(health, dict) and health.get("gateway_ip") == gateway_ip:
+                stamp = health.get("arp_observed_at")
+                if (type(stamp) in (int, float)
+                        and max(0, timestamp - CLIENT_ARP_MAX_AGE) <= stamp <= timestamp + CLIENT_ARP_CLOCK_SKEW):
+                    return compare_binding(expected_mac, [mac_address(health["gateway_arp_mac"])], stamp)
+        except (OSError, KeyError, ValueError):
+            pass
+    return compare_binding(expected_mac, [])
 
 
 def review(bundle, *, client_mac=None, client_ip=None, lan="192.168.1.0/24",
@@ -38,33 +95,37 @@ def review(bundle, *, client_mac=None, client_ip=None, lan="192.168.1.0/24",
     rows, logs = bundle["arp_table"], bundle.get("recent_logs", [])
     if not isinstance(rows, list) or not isinstance(logs, list):
         raise ValueError("arp_table and recent_logs must be lists")
-    findings, gaps = [], []
-
-    # Use the data-plane subnet only. Legacy exports may omit interface names.
-    by_mac, by_ip = defaultdict(set), defaultdict(set)
-    for row in rows:
-        try:
-            ip = IPv4Address(row["ip"])
-            if ip not in network or ip in (network.network_address, network.broadcast_address):
-                continue
-            mac = mac_address(row["mac"])
-        except (ValueError, KeyError, TypeError):
-            gaps.append("Skipped invalid or incomplete ARP entry.")
-            continue
-        by_mac[mac].add(str(ip))
-        by_ip[ip].add(mac)
+    findings = []
+    by_ip, gaps = arp_bindings(rows, network)
+    by_mac = defaultdict(set)
+    for ip, macs in by_ip.items():
+        for mac in macs:
+            by_mac[mac].add(str(ip))
     for mac, ips in sorted(by_mac.items()):
         if len(ips) > 1:
             findings.append(dict(kind="shared_mac", mac=mac, addresses=sorted(ips)))
     if client not in by_ip:
         gaps.append("Benign client absent from this gateway ARP snapshot.")
-    if client_mac:
-        expected = mac_address(client_mac)
-        if client in by_ip and by_ip[client] != {expected}:
-            findings.append(dict(kind="client_mac_mismatch", client=str(client),
-                                 expected=expected, observed=sorted(by_ip[client])))
+
+    context = bundle.get("arp_context")
+    if context is not None:
+        context = ARPContext.model_validate(context)
+        gateway_check = context.gateway_cache_for_client
+        client_check = context.client_cache_for_gateway
+        if client_check.status == "mismatch":
+            findings.append(dict(kind="gateway_mac_mismatch", gateway=str(gateway),
+                                 expected=client_check.expected_mac, observed=client_check.observed_macs))
+        elif client_check.expected_mac is None:
+            gaps.append("No verified gateway MAC supplied.")
+        elif client_check.status == "unknown":
+            gaps.append("No fresh usable client ARP observation for the gateway.")
     else:
-        gaps.append("No verified client MAC supplied. Only shared MACs were checked for ARP.")
+        gateway_check = compare_binding(client_mac, sorted(by_ip.get(client, ())))
+    if gateway_check.status == "mismatch":
+        findings.append(dict(kind="client_mac_mismatch", client=str(client),
+                             expected=gateway_check.expected_mac, observed=gateway_check.observed_macs))
+    elif gateway_check.expected_mac is None:
+        gaps.append("No verified client MAC supplied.")
 
     # Optional DNS evidence, independent of ARP. Evaluate each name and IP family
     # separately so an unconfigured IPv6 address is not judged by an IPv4 list.

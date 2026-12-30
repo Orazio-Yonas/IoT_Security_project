@@ -45,7 +45,9 @@ async def lifespan(app):
     stop = threading.Event()
     on_sample = archive if os.getenv("ARCHIVE_TELEMETRY") == "1" else None
     with dns_monitor.running(os.getenv("IOTGOAT_DNS_IFACE")):
-        worker = threading.Thread(target=collector.poll_loop, args=(stop,dns_monitor,on_sample), daemon=True)
+        worker = threading.Thread(
+            target=collector.poll_loop, args=(stop, dns_monitor, on_sample), kwargs={"policy": policy}, daemon=True,
+        )
         worker.start()
         try:
             yield

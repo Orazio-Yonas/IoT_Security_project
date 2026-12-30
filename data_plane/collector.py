@@ -11,7 +11,8 @@ import time
 import uuid
 
 import paramiko
-from shared.contract import TelemetryBundle
+from data_plane.arp_dns_review import client_arp_check, gateway_arp_check
+from shared.contract import ARPContext, TelemetryBundle
 
 MGMT_IP = str(ipaddress.IPv4Address(os.getenv("IOTGOAT_MGMT_IP", "192.168.56.10")))
 LAN_IP = str(ipaddress.IPv4Address(os.getenv("IOTGOAT_LAN_IP", "192.168.1.1")))
@@ -157,9 +158,13 @@ class GatewayCollector:
         self.latest_bundle = None
         self.last_error = None
 
-    def collect_once(self, monitor=None):
+    def collect_once(self, monitor=None, *, policy=None):
         started = time.time()
         dns_window = monitor.snapshot() if monitor is not None else None
+        if policy is not None:
+            client_arp = client_arp_check(
+                os.getenv("CLIENT_HEALTH_FILE"), LAN_IP, policy.get("gateway_mac"), started,
+            )
         with connection() as client:
             readings = {k: execute(client, command) for k,command in COMMANDS.items()}
         bundle = parse(readings, started)
@@ -167,6 +172,14 @@ class GatewayCollector:
             raise RuntimeError("All telemetry reads failed")
         if dns_window is not None:
             bundle = TelemetryBundle.model_validate({**bundle.model_dump(), "dns_window": dns_window})
+        if policy is not None:
+            bundle.arp_context = ARPContext(
+                client_ip=policy["client_ip"],
+                gateway_cache_for_client=gateway_arp_check(
+                    bundle, policy["client_ip"], policy["lan"], policy["client_mac"],
+                ),
+                client_cache_for_gateway=client_arp,
+            )
         with self.lock:
             self.latest_bundle, self.last_error = bundle, None
         return bundle
@@ -179,11 +192,11 @@ class GatewayCollector:
                 return None
             return bundle
 
-    def poll_loop(self, stop, monitor, on_sample=None):
+    def poll_loop(self, stop, monitor, on_sample=None, *, policy=None):
         while not stop.is_set():
             start = time.monotonic()
             try:
-                bundle = self.collect_once(monitor)
+                bundle = self.collect_once(monitor, policy=policy)
             except Exception as exc:
                 with self.lock:
                     self.last_error = type(exc).__name__

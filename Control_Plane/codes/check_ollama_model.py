@@ -17,9 +17,12 @@ SYSTEM_PROMPT = (
     "and recommend a proportionate containment decision. Base the decision on the "
     "observations in the telemetry. Distinguish UPnP forwarding from ARP bindings. "
     "An unauthorized-forward trigger supported by a rule in miniupnpd_forwards "
-    "indicates UPNP_ABUSE. For ARP_MITM, look for the same MAC bound to distinct "
-    "IP addresses in arp_table or a duplicate_mac_detected trigger. A single "
-    "binding and distinct IPs with distinct MACs are ordinary ARP entries. "
+    "indicates UPNP_ABUSE. Read the two computed arp_context checks independently. "
+    "A mismatch is suspected ARP poisoning. Name the gateway cache for "
+    "gateway_cache_for_client and the client cache for client_cache_for_gateway. "
+    "Use both names when both checks mismatch. Only a mismatch is positive evidence "
+    "from those checks. A shared MAC across distinct IPs or a duplicate_mac_detected "
+    "trigger is an ARP anomaly with an unresolved cause. "
     "For UPNP_ABUSE, containment requires evidence identifying who created the "
     "forward. A matching traffic flow alone leaves the creator unknown. In that "
     "case, return UPNP_ABUSE with NO_ACTION. "
@@ -32,9 +35,11 @@ SYSTEM_PROMPT = (
     "set target_ip to the source IP that the telemetry identifies as responsible "
     "for the incident. If attribution is ambiguous, keep the incident classification, "
     "choose NO_ACTION, leave target_ip null, and briefly explain the uncertainty. "
-    "For ARP incidents, report the finding with NO_ACTION. To request a DNS restart, "
-    "use DNS_DOS with NO_ACTION and restart_dnsmasq true. A firewall rule with a "
-    "port must use TCP or UDP. Leave sample_id and action_id null."
+    "For ARP_MITM, use NO_ACTION, target_ip null, and restart_dnsmasq false. "
+    "Choose an independently supported firewall action or DNS restart ahead of an ARP "
+    "observation. A stopped dnsmasq supports a standalone restart. A restart decision uses "
+    "DNS_DOS with NO_ACTION and restart_dnsmasq true. ARP evidence alone supports observation. "
+    "A firewall rule with a port must use TCP or UDP. Leave sample_id and action_id null."
 )
 
 
@@ -98,10 +103,73 @@ def decide(telemetry: TelemetryBundle) -> ContainmentDecision:
     with urlopen(request, timeout=300) as response:
         message = json.load(response)["message"]
     decision = ContainmentDecision.model_validate_json(message["content"], strict=True)
+
+    arp_reason = arp_observation_reason(telemetry)
+    if arp_reason is not None:
+        if not independent_action_supported(telemetry, decision):
+            return ContainmentDecision(attack_class="ARP_MITM", action="NO_ACTION", reason=arp_reason)
+    elif decision.attack_class == "ARP_MITM":
+        return ContainmentDecision(
+            attack_class="BENIGN", action="NO_ACTION",
+            reason="This snapshot supplies no evidence of an ARP mismatch or shared MAC anomaly.",
+        )
+
     if decision.restart_dnsmasq:
         # Contract validation permits this flag only for a standalone DNS restart.
         return decision.model_copy(update={"reason": dns_restart_reason(telemetry)})
     return decision
+
+
+def arp_observation_reason(telemetry: TelemetryBundle) -> str | None:
+    """Describe the ARP evidence using only the supplied snapshot."""
+    context = telemetry.arp_context
+    if context is not None:
+        caches = []
+        if context.gateway_cache_for_client.status == "mismatch":
+            caches.append("gateway cache")
+        if context.client_cache_for_gateway.status == "mismatch":
+            caches.append("client cache")
+        if caches:
+            return f"ARP mismatch in the {' and '.join(caches)}. Suspected ARP poisoning."
+
+    shared_mac_reason = "A shared MAC across distinct IPs is an ARP anomaly with an unresolved cause."
+    if any(trigger.startswith("duplicate_mac_detected:") for trigger in telemetry.anomaly_triggers):
+        return shared_mac_reason
+
+    first_ip_by_mac: dict[str, str] = {}
+    for entry in telemetry.arp_table:
+        ip, mac = entry.get("ip"), entry.get("mac", "").lower()
+        if ip and mac and first_ip_by_mac.setdefault(mac, ip) != ip:
+            return shared_mac_reason
+    return None
+
+
+def independent_action_supported(telemetry: TelemetryBundle, decision: ContainmentDecision) -> bool:
+    """Check whether the model's proposal has evidence independent of ARP."""
+    if decision.restart_dnsmasq:
+        return telemetry.dnsmasq_alive is False and telemetry.source_status.get("dnsmasq") in (None, "ok")
+    if (decision.action == "NO_ACTION" or decision.protocol not in ("tcp", "udp")
+            or telemetry.source_status.get("conntrack") == "error"):
+        return False
+
+    target = decision.target_ip
+    if decision.attack_class == "DNS_DOS":
+        if decision.protocol != "udp" or decision.port not in (None, 53):
+            return False
+        triggers = (f"dns_flow_count:{target}", f"udp_53_spike:{target}")
+        port = "53"
+    elif decision.attack_class == "PORT_SCAN":
+        triggers = (f"port_diversity:{target}", f"port_scan_burst:{target}")
+        port = str(decision.port) if decision.port is not None else None
+    else:
+        return False
+
+    return any(trigger in telemetry.anomaly_triggers for trigger in triggers) and any(
+        flow.get("src") == target
+        and flow.get("proto") == decision.protocol
+        and (port is None or flow.get("dport") == port)
+        for flow in telemetry.conntrack_summary
+    )
 
 
 def dns_restart_reason(telemetry: TelemetryBundle) -> str:
