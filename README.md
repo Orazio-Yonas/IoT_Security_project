@@ -1,50 +1,77 @@
-# IoTGoat Data Plane
+# IoTGoat Security Lab
 
-Laptop A collects telemetry from an IoTGoat gateway and checks it against a lab policy. Laptop B runs the controller and uses the API to read telemetry and request containment. Both hosts use the models in [shared/contract.py](shared/contract.py).
+**The data plane, control plane, Ollama, and dashboard run on one Ubuntu host.** The data plane collects telemetry from the IoTGoat VM over SSH. The control plane reads it through the local gateway API, asks Qwen for a recommendation, and publishes the result for the dashboard.
 
-## Architecture Overview
+**Dry-run mode leaves IoTGoat unchanged.** Live changes require local approval in `config/local_approval.json`. Firewall actions are limited to the designated test VM.
 
-Laptop A uses two VMware host-only networks to separate lab traffic from gateway management.
+## Project structure
 
-- **`vmnet2`** (`192.168.1.0/24`, DHCP **disabled**): Internal Layer-2 LAN connecting **OWASP IoTGoat**, the **Benign Client VM**, and the **Attacker VM**.
-- **`vmnet1`** (`192.168.56.0/24`): Out-of-band management network connecting Laptop A's Ubuntu host directly to IoTGoat's second NIC (`eth1`) for SSH polling and firewall enforcement.
-- **Tailscale WireGuard Mesh**: Connects **Laptop A** and **Laptop B** remotely (`100.x.y.z`) so Laptop B can query `GET /telemetry` and send `POST /enforce` without exposing port `8000` publicly.
+| Path | Purpose |
+| --- | --- |
+| [`data_plane/`](data_plane/) | `collector.py` reads telemetry, `live_gateway_api.py` serves the API, and `response.py` checks containment requests. |
+| [`Control_Plane/codes/`](Control_Plane/codes/) | `controller_cli.py` polls the API, `check_ollama_model.py` queries Qwen, and `qwen_agent.py` submits containment requests. |
+| [`shared/contract.py`](shared/contract.py) | Defines telemetry, decisions, and responses for both planes. |
+| [`web_app/`](web_app/) | `server.py` serves the read-only interface in `static/`. |
 
-| Node / VM | `vmnet2` (`192.168.1.0/24`) | `vmnet1` (`192.168.56.0/24`) | Role |
-| :--- | :--- | :--- | :--- |
-| **OWASP IoTGoat (OpenWrt)** | `192.168.1.1` (`eth0` / `br-lan`) | `192.168.56.10` (`eth1` / `mgmt`) | Edge gateway, telemetry source, `AGENT_GUARD` firewall |
-| **Benign Client VM (Ubuntu/Alpine)** | `192.168.1.100` | — | Generates normal HTTP/DNS traffic and benign DNS bursts |
-| **Attacker VM (Kali/Ubuntu)** | `192.168.1.200` | — | Runs ARP MitM, DNS DoS, MiniUPnP abuse, and port scan scripts |
+## Local setup
 
-## Setup
+Use Python 3.10+ and run Ollama with `qwen3.5:4b` at `127.0.0.1:11434`. The host services communicate over loopback. Two VMware host-only networks separate lab traffic from SSH management.
 
-Run these commands from the repository root with Python 3.10 or later.
+| Network | Default addresses |
+| --- | --- |
+| Lab LAN (`vmnet2`) | IoTGoat `192.168.1.1`, benign client `192.168.1.100`, test VM `192.168.1.200` |
+| Management (`vmnet1`) | IoTGoat SSH `192.168.56.10` |
+
+Verify the SSH host key and add it to `~/.ssh/known_hosts`. Use your SSH agent or set `IOTGOAT_SSH_KEY` to the private key path in `.env`.
+
+From the repository root, install the dependencies and generate a token.
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
+python3 -m venv venv
+source venv/bin/activate
 python -m pip install -r requirements.txt
+python -c 'import secrets; print(secrets.token_urlsafe(32))'
 ```
 
-The lab policy and credentials are local to each installation. On a fresh clone, add `.env`, `.env.*`, `.venv/`, `config/` and `runs/` to `.git/info/exclude` before creating those files or directories.
+Create a single `.env` in the repository root for all three Python services. Use a unique token of at least 32 characters and keep the file out of Git.
 
-## Running the gateway API
+```dotenv
+API_TOKEN=<generated-token>
+GATEWAY_URL=http://127.0.0.1:8000
+ALLOW_LIVE_CHANGES=0
+```
 
-1. Create a local `.env` with a unique `API_TOKEN` of at least 32 characters. Leave `ALLOW_LIVE_CHANGES=0` for dry runs.
-2. Verify the gateway SSH host key and add it to your known hosts file. Configure an SSH key in `.env` or use your SSH agent.
-3. Start one worker on the local host.
+## Run on the Ubuntu host
+
+Start the IoTGoat VM and Ollama. Open three terminals in the repository root on the same host. Run `source venv/bin/activate` in each.
+
+**1. Data plane — gateway API**
 
 ```bash
-python -m uvicorn data_plane.live_gateway_api:app --env-file .env --host 127.0.0.1 --port 8000
+ALLOW_LIVE_CHANGES=0 python -m uvicorn data_plane.live_gateway_api:app --env-file .env --host 127.0.0.1 --port 8000
 ```
 
-For access from Laptop B, bind to Laptop A's Tailscale address instead of loopback. Every endpoint requires an `Authorization: Bearer <API_TOKEN>` header.
+**2. Control plane — AI controller**
+
+```bash
+python -m dotenv run --no-override -- python -m Control_Plane.codes.controller_cli
+```
+
+**3. Dashboard**
+
+```bash
+python -m uvicorn web_app.server:app --env-file .env --host 127.0.0.1 --port 8765
+```
+
+Open [the dashboard](http://127.0.0.1:8765/) to see the latest recommendation. Check the controller terminal for the enforcement result.
+
+## Gateway API
+
+All requests require `Authorization: Bearer <API_TOKEN>`.
 
 | Endpoint | Purpose |
 | --- | --- |
-| `GET /health` | Check sample freshness, source status and dry-run mode. |
-| `GET /telemetry` | Read the latest gateway snapshot. Missing or stale data returns HTTP 503. |
-| `GET /analysis` | Review ARP, DNS and UPnP findings and gaps in coverage. |
-| `POST /enforce` | Submit a containment decision. Live changes require local approval. |
-
-Optional DNS monitoring uses Scapy and `dumpcap` with capture permissions on the interface named by `IOTGOAT_DNS_IFACE`. Leave it blank to disable capture. The benign VM can run `data_plane/client_probe.py` to publish client health checks.
+| `GET /health` | Check sample freshness and dry-run status. |
+| `GET /telemetry` | Read the latest snapshot. Missing or stale data returns HTTP 503. |
+| `POST /enforce` | Submit a containment request. |
+| `POST /decision` · `GET /decision` | Publish or read the latest recommendation. Restarting the API clears it. |

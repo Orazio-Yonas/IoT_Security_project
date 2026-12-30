@@ -4,43 +4,6 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
-class DNSWindow(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-    start_unix: int = Field(ge=0)
-    seconds: int = Field(gt=0, le=3600)
-    queries: int = Field(ge=0)
-    responses: int = Field(ge=0)
-    servfail: int = Field(ge=0)
-    client_queries: int = Field(ge=0)
-    client_responses: int = Field(ge=0)
-
-    @model_validator(mode="after")
-    def subsets(self):
-        if (self.servfail > self.responses or self.client_queries > self.queries
-                or self.client_responses > self.responses):
-            raise ValueError("DNS subset exceeds observed total")
-        return self
-
-
-class ARPCheck(BaseModel):
-    """Result of comparing one observed ARP cache entry with inventory."""
-
-    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
-    status: Literal["match", "mismatch", "unknown"]
-    expected_mac: str | None
-    observed_macs: list[str]
-    observed_at: float | None = Field(default=None, ge=0)
-
-
-class ARPContext(BaseModel):
-    """Independent checks of the gateway and client ARP caches."""
-
-    model_config = ConfigDict(extra="forbid", strict=True)
-    client_ip: str
-    gateway_cache_for_client: ARPCheck
-    client_cache_for_gateway: ARPCheck
-
-
 class TelemetryBundle(BaseModel):
     model_config = ConfigDict(allow_inf_nan=False)
     timestamp: float = Field(ge=0)
@@ -48,11 +11,9 @@ class TelemetryBundle(BaseModel):
     sample_id: str | None = None
     source_status: dict[str, Literal["ok", "truncated", "error"]] = Field(default_factory=dict)
     arp_table: list[dict[str, str]] = Field(default_factory=list)
-    arp_context: ARPContext | None = None
     conntrack_summary: list[dict[str, str]] = Field(default_factory=list)
     miniupnpd_forwards: list[str] = Field(default_factory=list)
     dnsmasq_alive: bool | None = None
-    dns_window: DNSWindow | None = None
     recent_logs: list[str] = Field(default_factory=list)
     anomaly_triggers: list[str] = Field(default_factory=list)
 
@@ -69,6 +30,10 @@ class ContainmentDecision(BaseModel):
     sample_id: str | None = Field(default=None, max_length=64)
     action_id: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9_-]{1,64}$")
 
+    @property
+    def requires_enforcement(self) -> bool:
+        return self.action != "NO_ACTION" or self.restart_dnsmasq
+
     @model_validator(mode="after")
     def consistent(self):
         if self.target_ip is not None:
@@ -84,6 +49,11 @@ class ContainmentDecision(BaseModel):
         if self.attack_class in ("BENIGN", "ARP_MITM") and self.action != "NO_ACTION":
             raise ValueError("Observation only")
         return self
+
+
+class PublishedDecision(ContainmentDecision):
+    """Latest controller recommendation with its gateway receipt time."""
+    timestamp: float = Field(ge=0, allow_inf_nan=False)
 
 
 class EnforceResponse(BaseModel):

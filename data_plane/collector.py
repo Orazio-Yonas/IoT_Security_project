@@ -11,8 +11,8 @@ import time
 import uuid
 
 import paramiko
-from data_plane.arp_dns_review import client_arp_check, gateway_arp_check
-from shared.contract import ARPContext, TelemetryBundle
+
+from shared.contract import TelemetryBundle
 
 MGMT_IP = str(ipaddress.IPv4Address(os.getenv("IOTGOAT_MGMT_IP", "192.168.56.10")))
 LAN_IP = str(ipaddress.IPv4Address(os.getenv("IOTGOAT_LAN_IP", "192.168.1.1")))
@@ -72,11 +72,13 @@ def execute(client, command):
         channel.close()
 
 
-def parse(readings, stamp, gateway_ip=LAN_IP):
+def parse(readings, stamp):
     """Values are (exit_status, stdout). Preserve absence, read errors and truncation."""
     status = {}
     rows = {}
     for key in COMMANDS:
+        if key == "dnsmasq":
+            continue  # pidof uses exit status 1 for a stopped service.
         code, raw = readings.get(key, (-1,""))
         status[key] = "ok" if code == 0 else "error"
         rows[key] = [s.strip() for s in raw.splitlines() if s.strip()] if code == 0 else []
@@ -103,9 +105,10 @@ def parse(readings, stamp, gateway_ip=LAN_IP):
 
     code, pid = readings.get("dnsmasq", (-1, ""))
     alive = None
-    if code == 0 and pid.split() and all(v.isdigit() for v in pid.split()):
+    pids = pid.split()
+    if code == 0 and pids and all(v.isdigit() for v in pids):
         alive = True
-    elif code == 1 and not pid.strip():
+    elif code == 1 and not pids:
         alive = False
         flags.add("dnsmasq_down")
     status["dnsmasq"] = "ok" if alive is not None else "error"
@@ -146,7 +149,7 @@ def parse(readings, stamp, gateway_ip=LAN_IP):
     logs = rows["logs"][-10:]
     if any(len(s)>512 for s in logs):
         status["logs"] = "truncated"
-    return TelemetryBundle(timestamp=stamp, gateway_ip=gateway_ip, sample_id=uuid.uuid4().hex,
+    return TelemetryBundle(timestamp=stamp, gateway_ip=LAN_IP, sample_id=uuid.uuid4().hex,
                            source_status=status, arp_table=arp, conntrack_summary=flows,
                            miniupnpd_forwards=forwards, dnsmasq_alive=alive,
                            recent_logs=[s[:512] for s in logs], anomaly_triggers=sorted(flags))
@@ -158,28 +161,13 @@ class GatewayCollector:
         self.latest_bundle = None
         self.last_error = None
 
-    def collect_once(self, monitor=None, *, policy=None):
+    def collect_once(self):
         started = time.time()
-        dns_window = monitor.snapshot() if monitor is not None else None
-        if policy is not None:
-            client_arp = client_arp_check(
-                os.getenv("CLIENT_HEALTH_FILE"), LAN_IP, policy.get("gateway_mac"), started,
-            )
         with connection() as client:
             readings = {k: execute(client, command) for k,command in COMMANDS.items()}
         bundle = parse(readings, started)
         if all(v == "error" for v in bundle.source_status.values()):
             raise RuntimeError("All telemetry reads failed")
-        if dns_window is not None:
-            bundle = TelemetryBundle.model_validate({**bundle.model_dump(), "dns_window": dns_window})
-        if policy is not None:
-            bundle.arp_context = ARPContext(
-                client_ip=policy["client_ip"],
-                gateway_cache_for_client=gateway_arp_check(
-                    bundle, policy["client_ip"], policy["lan"], policy["client_mac"],
-                ),
-                client_cache_for_gateway=client_arp,
-            )
         with self.lock:
             self.latest_bundle, self.last_error = bundle, None
         return bundle
@@ -192,11 +180,11 @@ class GatewayCollector:
                 return None
             return bundle
 
-    def poll_loop(self, stop, monitor, on_sample=None, *, policy=None):
+    def poll_loop(self, stop, on_sample=None):
         while not stop.is_set():
             start = time.monotonic()
             try:
-                bundle = self.collect_once(monitor, policy=policy)
+                bundle = self.collect_once()
             except Exception as exc:
                 with self.lock:
                     self.last_error = type(exc).__name__

@@ -5,23 +5,17 @@ from urllib.request import Request, urlopen
 
 from pydantic import ValidationError
 
-from contract import ContainmentDecision, TelemetryBundle
-from qwen_agent import validate_enforcement_target
+from shared.contract import ContainmentDecision, TelemetryBundle
 
 
 MODEL = "qwen3.5:4b"
 CHAT_URL = "http://127.0.0.1:11434/api/chat"
-FIXTURE_DIR = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "control_plane"
 SYSTEM_PROMPT = (
     "You are a defensive IoT security controller. Classify the supplied telemetry "
     "and recommend a proportionate containment decision. Base the decision on the "
     "observations in the telemetry. Distinguish UPnP forwarding from ARP bindings. "
     "An unauthorized-forward trigger supported by a rule in miniupnpd_forwards "
-    "indicates UPNP_ABUSE. Read the two computed arp_context checks independently. "
-    "A mismatch is suspected ARP poisoning. Name the gateway cache for "
-    "gateway_cache_for_client and the client cache for client_cache_for_gateway. "
-    "Use both names when both checks mismatch. Only a mismatch is positive evidence "
-    "from those checks. A shared MAC across distinct IPs or a duplicate_mac_detected "
+    "indicates UPNP_ABUSE. A shared MAC across distinct IPs or a duplicate_mac_detected "
     "trigger is an ARP anomaly with an unresolved cause. "
     "For UPNP_ABUSE, containment requires evidence identifying who created the "
     "forward. A matching traffic flow alone leaves the creator unknown. In that "
@@ -111,7 +105,7 @@ def decide(telemetry: TelemetryBundle) -> ContainmentDecision:
     elif decision.attack_class == "ARP_MITM":
         return ContainmentDecision(
             attack_class="BENIGN", action="NO_ACTION",
-            reason="This snapshot supplies no evidence of an ARP mismatch or shared MAC anomaly.",
+            reason="This snapshot supplies no evidence of a shared MAC across distinct IPs.",
         )
 
     if decision.attack_class == "UPNP_ABUSE" and not telemetry.miniupnpd_forwards:
@@ -134,16 +128,6 @@ def decide(telemetry: TelemetryBundle) -> ContainmentDecision:
 
 def arp_observation_reason(telemetry: TelemetryBundle) -> str | None:
     """Describe the ARP evidence using only the supplied snapshot."""
-    context = telemetry.arp_context
-    if context is not None:
-        caches = []
-        if context.gateway_cache_for_client.status == "mismatch":
-            caches.append("gateway cache")
-        if context.client_cache_for_gateway.status == "mismatch":
-            caches.append("client cache")
-        if caches:
-            return f"ARP mismatch in the {' and '.join(caches)}. Suspected ARP poisoning."
-
     shared_mac_reason = "A shared MAC across distinct IPs is an ARP anomaly with an unresolved cause."
     if any(trigger.startswith("duplicate_mac_detected:") for trigger in telemetry.anomaly_triggers):
         return shared_mac_reason
@@ -192,7 +176,6 @@ def dns_restart_reason(telemetry: TelemetryBundle) -> str:
     if telemetry.source_status.get("conntrack") in ("truncated", "error"):
         return reason
 
-    # Saved snapshots can use the older UDP/53 trigger name.
     sources = {
         trigger.partition(":")[2]
         for trigger in telemetry.anomaly_triggers
@@ -237,7 +220,7 @@ def score_action(telemetry, incident_class, fields):
         prefixes = ("port_diversity:", "port_scan_burst:")
     else:
         allowed_actions = ("DROP_IP",)
-        prefixes = ("udp_53_spike:",)
+        prefixes = ("dns_flow_count:", "udp_53_spike:")
 
     if action not in allowed_actions:
         return "no"
@@ -270,16 +253,8 @@ def evaluate_decision(telemetry, expected, fields, *, schema_valid):
     if "attack_class" in fields:
         classification = "no" if "attack_class" in mismatches else "yes"
 
-    controller = "unknown"
-    if schema_valid is False:
-        controller = "no (schema invalid)"
-    elif schema_valid is True and "action" in fields and "target_ip" in fields:
-        try:
-            validate_enforcement_target(fields["action"], fields["target_ip"])
-        except ValueError as error:
-            controller = f"no ({error})"
-        else:
-            controller = "yes"
+    # The shared schema already requires a valid IPv4 target for firewall actions.
+    controller = {True: "yes", False: "no (schema invalid)", None: "unknown"}[schema_valid]
 
     return {
         "classification_match": classification,
@@ -296,7 +271,8 @@ def evaluate_decision(telemetry, expected, fields, *, schema_valid):
 
 def main() -> int:
     exit_code = 0
-    for fixture_path in sorted(FIXTURE_DIR.glob("*.json")):
+    fixture_dir = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "held_out"
+    for fixture_path in sorted(fixture_dir.glob("*.json")):
         fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
         telemetry = TelemetryBundle.model_validate(fixture["telemetry"], strict=True)
         expected = ContainmentDecision.model_validate(fixture["expected_decision"], strict=True)

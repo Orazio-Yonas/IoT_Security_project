@@ -1,13 +1,10 @@
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
-import json
 from threading import Lock
 from urllib.request import Request, urlopen
-from uuid import uuid4
 
-from contract import ContainmentDecision, EnforceResponse, TelemetryBundle
-from controller_audit import ControllerAudit
+from shared.contract import ContainmentDecision, EnforceResponse, TelemetryBundle
 
 
 REQUEST_TIMEOUT_SECONDS = 5
@@ -65,7 +62,6 @@ def run_cycle(
     *,
     session: ControllerSession | None = None,
     bearer_token: str | None = None,
-    audit: ControllerAudit | None = None,
 ) -> EnforceResponse | DuplicateSnapshot:
     """Run one cycle with optional gateway authentication and snapshot deduplication."""
     gateway_url = gateway_url.rstrip("/")
@@ -80,46 +76,19 @@ def run_cycle(
         return DuplicateSnapshot(*snapshot_identity)
 
     sample_id = telemetry.sample_id
-    audit_records = []
-    audit_fields = {
-        "schema_version": 2, "decision_cycle_id": str(uuid4()), "sample_id": sample_id,
-        "telemetry": telemetry.model_dump(mode="json"),
-    } if audit is not None else {}
-
-    def enforce(request: Request, attempt: int) -> EnforceResponse:
-        if audit is None:
-            return _enforce(request)
-        outcome = None
-        try:
-            outcome = _enforce(request)
-            return outcome
-        finally:
-            audit_records.append(dict(
-                audit_fields, audit_event_id=str(uuid4()), attempt=attempt, decision=json.loads(request.data),
-                client_outcome="response_received" if outcome is not None else "response_unknown",
-                enforce_response=outcome.model_dump(mode="json") if outcome is not None else None,
-            ))
-
     retain_snapshot = False
     try:
         decision = _validate_decision(decide(telemetry))
-        if not _requires_enforcement(decision):
-            response = EnforceResponse(applied=False, rejected_reason="no_action_needed")
+        if not decision.requires_enforcement:
             retain_snapshot = True
-            if audit is not None:
-                audit_records.append(dict(
-                    audit_fields, audit_event_id=str(uuid4()), attempt=None,
-                    client_outcome="no_enforcement", enforce_response=None,
-                    decision=dict(decision.model_dump(mode="json"), sample_id=sample_id),
-                ))
-            return response
+            return EnforceResponse(applied=False, rejected_reason="no_action_needed")
         enforcement_request = _enforcement_request(
             gateway_url, decision, sample_id=sample_id, bearer_token=bearer_token,
         )
 
         # A POST error may leave the enforcement outcome unknown.
         retain_snapshot = True
-        response = enforce(enforcement_request, 1)
+        response = _enforce(enforcement_request)
         if (
             correct is None
             or response.applied
@@ -136,39 +105,24 @@ def run_cycle(
             replacement = _validate_decision(replacement)
         except (TypeError, ValueError):
             return response
-        if not _requires_enforcement(replacement):
+        if not replacement.requires_enforcement:
             return response
 
-        return enforce(_enforcement_request(
+        return _enforce(_enforcement_request(
             gateway_url, replacement, sample_id=sample_id, bearer_token=bearer_token,
-        ), 2)
+        ))
     finally:
         if session is not None:
             if retain_snapshot:
                 session.complete_snapshot(*snapshot_identity)
             else:
                 session.release_snapshot(*snapshot_identity)
-        # Audit uploads run after the cycle so they cannot delay a protected-IP correction.
-        if audit is not None:
-            for record in audit_records:
-                audit.save_and_mirror(record, timeout=REQUEST_TIMEOUT_SECONDS)
 
 
 def _validate_decision(decision: ContainmentDecision) -> ContainmentDecision:
     if not isinstance(decision, ContainmentDecision):
         raise TypeError("decide must return a ContainmentDecision")
-    decision = ContainmentDecision.model_validate(dict(decision), strict=True)
-    validate_enforcement_target(decision.action, decision.target_ip)
-    return decision
-
-
-def validate_enforcement_target(action: str, target_ip: str | None) -> None:
-    if action in ("DROP_IP", "RATE_LIMIT_IP") and not (target_ip or "").strip():
-        raise ValueError(f"{action} requires a non-empty target_ip")
-
-
-def _requires_enforcement(decision: ContainmentDecision) -> bool:
-    return decision.action != "NO_ACTION" or decision.restart_dnsmasq
+    return ContainmentDecision.model_validate(dict(decision), strict=True)
 
 
 def _enforcement_request(

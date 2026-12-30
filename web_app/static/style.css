@@ -1,0 +1,101 @@
+:root {
+  font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif;
+  color: #172b31;
+  background: #f5f7f8;
+  --green: #00765f;
+  --muted: #596e76;
+  --line: #e1e7e9;
+}
+* { box-sizing: border-box }
+body,h1,h2,h3,p,dl,dd,pre { margin: 0 }
+body { font-size: 14px; line-height: 1.5 }
+[hidden] { display: none !important }
+:focus-visible { outline: 3px solid #57cbb3; outline-offset: 3px }
+svg { flex-shrink: 0; vertical-align: middle }
+.wrap { width: min(1000px, 91%); margin: 0 auto }
+header { background: #0b3435; color: white }
+.bar,.brand,.workspace,#status,.heading,.sync,button,.badges,.time,#classification,
+h3,dt,footer,footer span,summary { display:flex; align-items:center; gap:8px }
+.bar { height:74px; gap:24px }
+.brand { font-size:23px; font-weight:700; letter-spacing:-1px; gap:10px }
+.brand svg,.workspace svg { color:#63e4bc }
+.workspace { margin-left:32px; height:100%; padding:3px 4px 0; border-bottom:3px solid #68e0bc; font-weight:600 }
+#status { margin-left:auto; padding:5px 12px; border:1px solid #426362; border-radius:30px; color:#e7f4f3; font-size:13px }
+#status::before,#classification::before { content:""; width:7px; height:7px; border-radius:50%; background:currentColor }
+#status::before { background:#f8bf5e }
+#status.online::before { background:#65e8ae }
+.avatar { display:grid; place-items:center; background:#d1f6e8; color:#105549; width:35px; height:35px; border-radius:50%; font-weight:700; font-size:13px }
+.heading { justify-content:space-between; margin:38px 0 26px }
+h1 { font-size:32px; letter-spacing:-1.15px; line-height:1.28 }
+.heading p { font-size:15px; margin-top:6px; color:var(--muted) }
+.sync { gap:16px; color:var(--muted); font-size:13px }
+button {
+  background:white; border:1px solid #d5dee0; border-radius:8px; padding:9px 15px;
+  color:#263d43; font:inherit; line-height:20px; font-weight:600;
+  box-shadow:0 1px 2px #18323008; cursor:pointer;
+}
+button:hover { background:#f6faf9; border-color:#a9bfba }
+button:disabled { cursor:wait; opacity:.65 }
+@keyframes spin { to { transform:rotate(360deg) } }
+@media (prefers-reduced-motion:no-preference) {
+  button:disabled svg { animation:spin .85s linear infinite }
+}
+#alert { padding:12px 16px; background:#fff1df; border-radius:9px; color:#884608; margin-bottom:18px }
+article { margin-bottom:40px; background:white; border:1px solid #dce4e6; border-radius:15px; overflow:hidden; box-shadow:0 2px 4px #142c3105, 0 4px 12px #142c3103 }
+.hero { position:relative; isolation:isolate; padding:32px 38% 32px 32px; background:linear-gradient(105deg,#fbfefd 6%,#def6ed) }
+.hero::before,.hero::after { content:""; position:absolute; inset:0; z-index:-1; mask-image:linear-gradient(to right,transparent 36%,black 68%) }
+.hero::before { background:radial-gradient(#69b2a558 .9px,transparent .9px) 0 0 / 13px 13px }
+.hero::after { background:url(gateway.svg) right 18px center / min(37%, 288px) auto no-repeat }
+.badges { gap:14px; flex-wrap:wrap }
+#classification { font:600 12px/18px "SFMono-Regular",Consolas,monospace; padding:4px 10px; border-radius:20px; color:#405c6b; background:#e7eff3 }
+#classification.benign { color:#076a52; background:#d8f6e9 }
+#classification.threat { color:#a83238; background:#fee8e7 }
+.time { color:#53686e; font-size:13px; gap:6px }
+h2 { font-size:29px; letter-spacing:-.9px; line-height:1.28; margin:14px 0 5px }
+.hero p { color:#475e66; font-size:15px }
+.reason,dl,details,footer { border-top:1px solid var(--line); padding:24px 32px }
+h3 { font-size:17px; letter-spacing:-.25px }
+h3 svg { color:var(--green) }
+#reason { color:#40555e; font-size:16px; line-height:1.6; margin-top:9px; overflow-wrap:anywhere; white-space:pre-wrap }
+#limit { color:var(--muted); font-size:13px; margin-top:8px }
+dl { display:grid; grid-template-columns:repeat(3,1fr) }
+dl div + div { border-left:1px solid var(--line); padding-left:32px }
+dt { color:var(--muted) }
+dd { font-size:17px; font-weight:600; margin-top:6px; font-variant-numeric:tabular-nums }
+details { padding-block:17px }
+summary { width:fit-content; color:var(--green); font-weight:600; cursor:pointer; list-style:none }
+summary::-webkit-details-marker { display:none }
+details[open] summary svg:last-child { transform:rotate(180deg) }
+pre { margin-top:14px; padding:16px; background:#f3f7f8; border-radius:8px; font-size:13px; white-space:pre-wrap; overflow-wrap:anywhere }
+footer { justify-content:space-between; background:#fcfdfd; color:var(--muted); font-size:13px; padding-block:16px }
+@media (max-width:760px) {
+  .wrap { width:93% }
+  .bar { gap:15px; height:64px }
+  .workspace { margin-left:12px }
+  .avatar,#checked { display:none }
+  .heading { margin:26px 0 20px }
+  h1 { font-size:27px }
+  h2 { font-size:24px }
+  .hero { padding:24px 35% 24px 20px }
+  .hero::after { background-position:right -6px center }
+  .reason,dl,details,footer { padding-inline:20px }
+  dl div + div { padding-left:18px }
+}
+@media (max-width:560px) {
+  .brand { font-size:21px; gap:6px }
+  .workspace { display:none }
+  #status { font-size:12px }
+  .heading { align-items:flex-start }
+  .heading p,.hero p { font-size:14px }
+  button { font-size:0; gap:0; padding:10px }
+  .hero { padding:20px }
+  .hero::after { background-position:right -6px top 5px; background-size:34% auto }
+  .badges { gap:8px; flex-direction:column; align-items:flex-start }
+  h2 { max-width:76%; font-size:22px }
+  #reason { font-size:15px }
+  dl { grid-template-columns:1fr; gap:12px }
+  dl div,dl div + div { display:flex; justify-content:space-between; align-items:center; padding:0; border:none }
+  dd { margin:0; font-size:15px }
+  footer { font-size:12px; padding-inline:14px }
+  footer span { gap:5px }
+}

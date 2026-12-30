@@ -3,4 +3,3 @@ uvicorn[standard]>=0.32,<1
 pydantic>=2.9,<3
 paramiko==4.0.0
 python-dotenv>=1,<2
-scapy>=2.6.1,<3

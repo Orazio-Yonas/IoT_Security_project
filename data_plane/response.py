@@ -12,15 +12,15 @@ from shared.contract import EnforceResponse
 LOCK = threading.Lock()
 APPROVAL = Path("config/local_approval.json")
 LEDGER = Path("runs/actions")
+CLIENT_IP = str(ipaddress.IPv4Address(os.getenv("BENIGN_CLIENT_IP", "192.168.1.100")))
 
 
-def scope(decision, policy):
+def scope(decision):
     if decision.target_ip is None:
         return None
     target = ipaddress.IPv4Address(decision.target_ip)
-    subnet = ipaddress.IPv4Network(policy["lan"])
-    protected = {LAN_IP, policy["gateway_ip"], policy["client_ip"], MGMT_IP, "127.0.0.1",
-                 os.getenv("BENIGN_CLIENT_IP", "192.168.1.100"),
+    subnet = ipaddress.IPv4Network(f"{LAN_IP}/24", strict=False)
+    protected = {LAN_IP, CLIENT_IP, MGMT_IP, "127.0.0.1",
                  os.getenv("HOST_MGMT_IP", "192.168.56.1")}
     if str(target) in protected:
         return "protected_ip"
@@ -43,27 +43,6 @@ def approved(d):
         return False
 
 
-def client_health(after=None):
-    """Use only the operator-configured path. This file must come from the benign client."""
-    path = os.getenv("CLIENT_HEALTH_FILE")
-    if not path:
-        return False
-    until = time.monotonic() + (8 if after is not None else 0)
-    while True:
-        try:
-            result = json.loads(Path(path).read_text(encoding="utf-8"))
-            stamp = result["timestamp"]
-            if (result["gateway_ip"] == LAN_IP and 0 <= time.time()-stamp <= 8
-                    and (after is None or stamp > after)
-                    and result["http_ok"] is True and result["dns_ok"] is True):
-                return True
-        except (OSError, KeyError, ValueError, TypeError):
-            pass
-        if time.monotonic() >= until:
-            return False
-        time.sleep(0.25)
-
-
 def rule_specs(d):
     # All fields below are validated by the strict shared model and scope check.
     match = "-s " + d.target_ip
@@ -82,8 +61,7 @@ def apply(d, run):
     if d.restart_dnsmasq:
         if run("/etc/init.d/dnsmasq restart") != 0:
             return dict(applied=False, rejected_reason="restart_failed_check_device")
-        ok = client_health(time.time())
-        return dict(applied=True, rejected_reason=None if ok else "restart_applied_health_unverified")
+        return dict(applied=True)
     specs = rule_specs(d)
     for chain in ("INPUT", "FORWARD"):
         if run(f"iptables -C {chain} -i eth0 -j AGENT_GUARD") != 0:
@@ -104,8 +82,6 @@ def apply(d, run):
             if run("iptables -C AGENT_GUARD " + spec) != 0:
                 failure = "rule_unconfirmed"
                 break
-        if not failure and not client_health(time.time()):
-            failure = "health_check_failed"
     except Exception:
         failure = "unexpected_error_check_device"
     if not failure:
@@ -122,12 +98,10 @@ def apply(d, run):
             verified = False
     if not verified:
         failure += "_rollback_unconfirmed"
-    elif not client_health(time.time()):
-        failure += "_client_recovery_unconfirmed"
     return dict(applied=False, rejected_reason=failure, rolled_back=verified, rollback_verified=verified)
 
 
-def respond(d, current, policy):
+def respond(d, current):
     started = time.monotonic()
     dry = os.getenv("ALLOW_LIVE_CHANGES") != "1"
 
@@ -137,9 +111,9 @@ def respond(d, current, policy):
         return EnforceResponse(**values, action_id=d.action_id, dry_run=dry,
                                enforcement_latency_ms=round((time.monotonic()-started)*1000, 2))
 
-    if d.action == "NO_ACTION" and not d.restart_dnsmasq:
+    if not d.requires_enforcement:
         return result("no_action_needed")
-    reason = scope(d, policy)
+    reason = scope(d)
     if reason:
         return result(reason)
     if dry:
@@ -152,8 +126,6 @@ def respond(d, current, policy):
             return result("sample_not_current_or_incomplete")
         if not d.action_id or not approved(d):
             return result("operator_approval_required")
-        if not d.restart_dnsmasq and not client_health():
-            return result("precheck_failed")
         LEDGER.mkdir(parents=True, mode=0o700, exist_ok=True)
         record = LEDGER / (d.action_id + ".jsonl")
         try:

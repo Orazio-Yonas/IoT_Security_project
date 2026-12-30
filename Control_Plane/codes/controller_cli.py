@@ -9,13 +9,13 @@ from http.client import HTTPException
 from time import sleep
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
 
 from pydantic import ValidationError
 
-from check_ollama_model import decide
-from contract import ContainmentDecision, TelemetryBundle
-from controller_audit import ControllerAudit
-from qwen_agent import ControllerSession, DuplicateSnapshot, run_cycle
+from shared.contract import ContainmentDecision, TelemetryBundle
+from .check_ollama_model import decide
+from .qwen_agent import ControllerSession, DuplicateSnapshot, run_cycle
 
 
 class InferenceUnavailable(Exception):
@@ -36,6 +36,41 @@ def decide_for_poll(telemetry: TelemetryBundle) -> ContainmentDecision:
         raise InferenceRejected(error.code) from None
     except (OSError, HTTPException, ValidationError, json.JSONDecodeError, UnicodeDecodeError, KeyError, TypeError):
         raise InferenceUnavailable from None
+
+
+def publish_decision(gateway_url: str, token: str, decision: ContainmentDecision) -> None:
+    """Best-effort reporting, independent of the enforcement result."""
+    request = Request(
+        gateway_url.rstrip("/") + "/decision",
+        data=decision.model_dump_json().encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    request.add_unredirected_header("Authorization", f"Bearer {token}")
+    try:
+        with urlopen(request, timeout=3):
+            pass
+    except HTTPError as error:
+        error.close()
+        print(f"Could not publish the AI decision to the dashboard (HTTP {error.code}).", file=sys.stderr)
+    except (OSError, HTTPException, ValueError):
+        print("Could not publish the AI decision to the dashboard.", file=sys.stderr)
+
+
+def run_poll(gateway_url: str, token: str, session: ControllerSession):
+    decision = None
+
+    def capture(telemetry: TelemetryBundle) -> ContainmentDecision:
+        nonlocal decision
+        decision = decide_for_poll(telemetry)
+        return decision
+
+    try:
+        return run_cycle(gateway_url, capture, session=session, bearer_token=token)
+    finally:
+        # Reporting must never delay an enforcement request or trigger a retry.
+        if decision is not None:
+            publish_decision(gateway_url, token, decision)
 
 
 def read_configuration() -> tuple[str, str, float]:
@@ -84,11 +119,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(str(error))
 
     session = ControllerSession()
-    audit = ControllerAudit(gateway_url, token)
     try:
         while True:
             try:
-                result = run_cycle(gateway_url, decide_for_poll, session=session, bearer_token=token, audit=audit)
+                result = run_poll(gateway_url, token, session)
             except HTTPError as error:
                 if error.code == 401:
                     print("Gateway authentication failed (HTTP 401). Check API_TOKEN.", file=sys.stderr)

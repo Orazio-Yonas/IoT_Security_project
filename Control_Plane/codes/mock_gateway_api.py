@@ -5,10 +5,9 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from contract import ContainmentDecision, EnforceResponse, TelemetryBundle
+from shared.contract import ContainmentDecision, EnforceResponse, TelemetryBundle
 
 
-FIXTURE_DIR = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "control_plane"
 PROTECTED_IPS = {"192.168.1.100"}
 
 
@@ -52,25 +51,23 @@ class MockGatewayHandler(BaseHTTPRequestHandler):
             self.send_error(422, "Invalid containment decision")
             return
 
-        if decision.action == "NO_ACTION" and not decision.restart_dnsmasq:
+        if not decision.requires_enforcement:
             response = EnforceResponse(applied=False, rejected_reason="no_action_needed")
         elif decision.target_ip in PROTECTED_IPS:
-            response = EnforceResponse(
-                applied=False,
-                rolled_back=False,
-                rejected_reason="protected_ip",
-            )
+            response = EnforceResponse(applied=False, rejected_reason="protected_ip")
         else:
-            response = EnforceResponse(applied=True, rolled_back=False)
+            response = EnforceResponse(applied=True)
         self.send_json(response.model_dump_json())
 
 
 def main() -> None:
+    fixture_dir = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "held_out"
+    samples = {path.stem: path for path in fixture_dir.glob("*.json")}
     parser = argparse.ArgumentParser(description="Run the mock gateway on localhost.")
-    parser.add_argument("--fixture", choices=("benign_normal", "dns_dos"), required=True)
+    parser.add_argument("--fixture", choices=sorted(samples), required=True)
     args = parser.parse_args()
 
-    fixture = json.loads((FIXTURE_DIR / f"{args.fixture}.json").read_text(encoding="utf-8"))
+    fixture = json.loads(samples[args.fixture].read_text(encoding="utf-8"))
     MockGatewayHandler.telemetry = TelemetryBundle.model_validate(
         fixture["telemetry"], strict=True
     )

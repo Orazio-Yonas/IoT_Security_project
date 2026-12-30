@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AI decision · IoTGoat</title>
+  <link rel="icon" href="gateway.svg">
+  <link rel="stylesheet" href="style.css">
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <header>
+    <div class="wrap bar">
+      <div class="brand">
+        <svg viewBox="0 0 34 38" width="32" height="36" fill="none" aria-hidden="true">
+          <path d="M17 2 31 7v10c0 8-6 14-14 18C9 31 3 25 3 17V7Z" stroke="currentColor" stroke-width="2.8" stroke-linejoin="round"/>
+          <path d="m10 16 5 5 9-10" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>IoTGoat
+      </div>
+      <div class="workspace"><i data-icon="chip"></i>AI controller</div>
+      <span id="status" role="status">Connecting</span>
+      <span class="avatar" title="Local operator">OP</span>
+    </div>
+  </header>
+  <main class="wrap">
+    <div class="heading">
+      <div>
+        <h1>AI decision</h1>
+        <p>Latest recommendation for your IoTGoat gateway.</p>
+      </div>
+      <div class="sync">
+        <span id="checked"></span>
+        <button id="refresh" aria-label="Refresh decision"><i data-icon="refresh"></i>Refresh</button>
+      </div>
+    </div>
+    <p id="alert" role="alert" hidden></p>
+    <article aria-labelledby="action">
+      <div class="hero" aria-live="polite" aria-atomic="true">
+        <div class="badges">
+          <span id="classification">Pending</span>
+          <span class="time" hidden><i data-icon="clock"></i><time id="received"></time></span>
+        </div>
+        <h2 id="action">Waiting for a decision</h2>
+        <p id="description">Checking for a response from the controller…</p>
+      </div>
+      <div id="result" hidden>
+        <section class="reason">
+          <h3><i data-icon="chip"></i>AI reasoning</h3>
+          <p id="reason"></p>
+          <p id="limit" hidden>The controller reached its 200-character limit. The explanation may be incomplete.</p>
+        </section>
+        <dl>
+          <div>
+            <dt><i data-icon="target"></i>Target IP</dt>
+            <dd id="target"></dd>
+          </div>
+          <div>
+            <dt><i data-icon="network"></i>Protocol</dt>
+            <dd id="protocol"></dd>
+          </div>
+          <div>
+            <dt><i data-icon="server"></i>Port</dt>
+            <dd id="port"></dd>
+          </div>
+        </dl>
+        <details>
+          <summary><i data-icon="code"></i>Decision JSON<i data-icon="down"></i></summary>
+          <pre id="json"></pre>
+        </details>
+      </div>
+      <footer>
+        <span><i data-icon="sync"></i>Auto-refresh every 3s</span>
+        <span><i data-icon="eye"></i>Read only</span>
+      </footer>
+    </article>
+  </main>
+</body>
+</html>
