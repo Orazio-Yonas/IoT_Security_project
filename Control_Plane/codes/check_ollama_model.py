@@ -114,6 +114,18 @@ def decide(telemetry: TelemetryBundle) -> ContainmentDecision:
             reason="This snapshot supplies no evidence of an ARP mismatch or shared MAC anomaly.",
         )
 
+    if decision.attack_class == "UPNP_ABUSE" and not telemetry.miniupnpd_forwards:
+        upnp_status = telemetry.source_status.get("upnp", "unknown")
+        if upnp_status == "ok":
+            return ContainmentDecision(
+                attack_class="BENIGN", action="NO_ACTION",
+                reason="The collected UPnP forwarding table is empty.",
+            )
+        return ContainmentDecision(
+            attack_class="UPNP_ABUSE", action="NO_ACTION",
+            reason=f"The UPnP read reports {upnp_status}. The forwarding evidence is inconclusive.",
+        )
+
     if decision.restart_dnsmasq:
         # Contract validation permits this flag only for a standalone DNS restart.
         return decision.model_copy(update={"reason": dns_restart_reason(telemetry)})
