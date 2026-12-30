@@ -1,5 +1,5 @@
-# Autonomous Edge-Gateway Intrusion Triage and Firewall Containment 
-# for IoT Networks Using a Lightweight Single-Agent LLM
+# Autonomous Edge-Gateway Intrusion Triage and Firewall Containment for IoT Networks Using a Lightweight Single-Agent LLM
+
 ![alt text](poster.png)
 **The data plane, control plane, Ollama, and dashboard run on one Ubuntu host.** The data plane collects telemetry from the IoTGoat VM over SSH. The control plane reads it through the local gateway API, asks Qwen for a recommendation, and publishes the result for the dashboard.
 
