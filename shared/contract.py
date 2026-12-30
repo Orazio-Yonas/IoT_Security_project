@@ -22,6 +22,25 @@ class DNSWindow(BaseModel):
         return self
 
 
+class ARPCheck(BaseModel):
+    """Result of comparing one observed ARP cache entry with inventory."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+    status: Literal["match", "mismatch", "unknown"]
+    expected_mac: str | None
+    observed_macs: list[str]
+    observed_at: float | None = Field(default=None, ge=0)
+
+
+class ARPContext(BaseModel):
+    """Independent checks of the gateway and client ARP caches."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    client_ip: str
+    gateway_cache_for_client: ARPCheck
+    client_cache_for_gateway: ARPCheck
+
+
 class TelemetryBundle(BaseModel):
     model_config = ConfigDict(allow_inf_nan=False)
     timestamp: float = Field(ge=0)
@@ -29,6 +48,7 @@ class TelemetryBundle(BaseModel):
     sample_id: str | None = None
     source_status: dict[str, Literal["ok", "truncated", "error"]] = Field(default_factory=dict)
     arp_table: list[dict[str, str]] = Field(default_factory=list)
+    arp_context: ARPContext | None = None
     conntrack_summary: list[dict[str, str]] = Field(default_factory=list)
     miniupnpd_forwards: list[str] = Field(default_factory=list)
     dnsmasq_alive: bool | None = None
